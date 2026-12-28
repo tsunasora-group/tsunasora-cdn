@@ -57,6 +57,9 @@ export default function App() {
   const [rootName, setRootName] = useState("");
   const [rootDragging, setRootDragging] = useState(false);
   const rootFileInput = useRef<HTMLInputElement>(null);
+  const [namedFiles, setNamedFiles] = useState<RootFile[]>([]);
+  const [namedName, setNamedName] = useState("");
+  const namedFileInput = useRef<HTMLInputElement>(null);
 
   const loadServices = useCallback(async () => {
     const data = await api<{ services: Service[] }>("/api/services");
@@ -88,6 +91,18 @@ export default function App() {
   useEffect(() => {
     loadRootFiles().catch((e: Error) => setError(e.message));
   }, [loadRootFiles]);
+
+  const loadNamedFiles = useCallback(async (service: string) => {
+    if (!service) {
+      setNamedFiles([]);
+      return;
+    }
+    const data = await api<{ files: RootFile[] }>(`/api/services/${service}/named-files`);
+    setNamedFiles(Array.isArray(data.files) ? data.files : []);
+  }, []);
+  useEffect(() => {
+    loadNamedFiles(selected).catch((e: Error) => setError(e.message));
+  }, [selected, loadNamedFiles]);
 
   async function register() {
     setError("");
@@ -182,6 +197,48 @@ export default function App() {
     }
   }
 
+  async function uploadNamed(list: FileList | File[]) {
+    if (!selected) {
+      setError("先にサービスを選択してください");
+      return;
+    }
+    const files = Array.from(list);
+    if (files.length === 0) return;
+    if (namedName.trim() && files.length > 1) {
+      setError("ファイル名を指定する場合は1ファイルだけ選択してください");
+      return;
+    }
+    setError("");
+    setBusy(true);
+    try {
+      for (const file of files) {
+        const form = new FormData();
+        form.append("file", file);
+        if (namedName.trim()) form.append("name", namedName.trim());
+        await api(`/api/services/${selected}/named-files`, { method: "POST", body: form });
+      }
+      setNamedName("");
+      await loadNamedFiles(selected);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeNamed(file: RootFile) {
+    if (!confirm(`${file.name} を削除しますか。配信URLも使えなくなります。`)) return;
+    setError("");
+    try {
+      await api(`/api/services/${selected}/named-files/${encodeURIComponent(file.name)}`, {
+        method: "DELETE",
+      });
+      await loadNamedFiles(selected);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
   async function removeRoot(file: RootFile) {
     if (!confirm(`${file.name} を削除しますか。配信URLも使えなくなります。`)) return;
     setError("");
@@ -198,7 +255,7 @@ export default function App() {
       <h1>cdn 管理画面</h1>
       <p className="lead">
         サービスの登録と、ファイルのアップロード・一覧・削除を行います。
-        ファイルは内容ハッシュの識別子で cdn.tsunasora.com から配信されます。
+        ファイルは内容ハッシュ（SHA-256全体）の識別子で cdn.tsunasora.com から配信されます。名前指定の固定ファイルも置けます。
       </p>
 
       {error && (
@@ -319,6 +376,77 @@ export default function App() {
                           URLをコピー
                         </button>
                         <button className="button danger" onClick={() => void remove(f)}>
+                          削除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="panel" aria-labelledby="named-title">
+        <h2 id="named-title">名前指定ファイル{selected ? `（${selected}）` : ""}</h2>
+        <p>
+          ハッシュに左右されない固定名で、選択中サービスの配下に置きます
+          （cdn.tsunasora.com/{selected || "<サービス>"}/&lt;ファイル名&gt;）。
+          同名でアップロードすると上書きされます。
+        </p>
+        <div className="row">
+          <input
+            className="input"
+            placeholder="ファイル名（省略時は元の名前）"
+            value={namedName}
+            onChange={(e) => setNamedName(e.target.value)}
+          />
+          <button className="button secondary" disabled={busy || !selected} onClick={() => namedFileInput.current?.click()}>
+            ファイルを選択してアップロード
+          </button>
+        </div>
+        <input
+          ref={namedFileInput}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            if (e.target.files) void uploadNamed(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        {namedFiles.length === 0 ? (
+          <p>名前指定ファイルがありません。</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ファイル名</th>
+                  <th>配信URL</th>
+                  <th>サイズ</th>
+                  <th>更新日時</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {namedFiles.map((f) => (
+                  <tr key={f.name}>
+                    <td>{f.name}</td>
+                    <td>
+                      <a href={f.url} target="_blank" rel="noopener noreferrer">
+                        {f.url}
+                      </a>
+                    </td>
+                    <td>{formatSize(f.size)}</td>
+                    <td>{new Date(f.updatedAt).toLocaleString("ja-JP")}</td>
+                    <td>
+                      <div className="row nowrap">
+                        <button className="button secondary" onClick={() => navigator.clipboard.writeText(f.url)}>
+                          URLをコピー
+                        </button>
+                        <button className="button danger" onClick={() => void removeNamed(f)}>
                           削除
                         </button>
                       </div>

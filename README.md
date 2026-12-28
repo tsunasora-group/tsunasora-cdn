@@ -16,7 +16,7 @@ https://cdn.tsunasora.com/<サービス>/<識別子>.<拡張子>
 ```
 
 - `<サービス>`: アップロード元のサービス名
-- `<識別子>`: ファイル内容のハッシュ（SHA-256の先頭16文字）
+- `<識別子>`: ファイル内容のハッシュ（SHA-256全体、64文字）
 - `<拡張子>`: 元ファイルの拡張子
 
 内容で識別子が決まるため、同じ内容のファイルは同じURLになります。
@@ -66,6 +66,12 @@ https://cdn.tsunasora.com/<ファイル名>
 - `POST /api/root/files` — ルートファイルのアップロード／上書き（管理者のみ）
 - `GET /api/root/files` — ルートファイル一覧（管理者のみ）
 - `DELETE /api/root/files/{name}` — ルートファイルの削除（管理者のみ）
+- `POST /api/services/{service}/named-files` — 名前指定ファイルのアップロード／上書き
+- `GET /api/services/{service}/named-files` — 名前指定ファイル一覧
+- `DELETE /api/services/{service}/named-files/{name}` — 名前指定ファイルの削除
+
+名前指定ファイルは `<サービス>/<ファイル名>` で配信される固定名ファイルで、
+ハッシュ識別子とは別に扱われます（キャッシュは1時間）。
 
 認証は、管理画面の認証ゲート経由か、サービスごと／管理者のAPIキー
 （`Authorization: Bearer`）です。メタデータはSQLite／MySQL／PostgreSQLに

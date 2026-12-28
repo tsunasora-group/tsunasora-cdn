@@ -266,7 +266,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, gated bool
 		return
 	}
 	sum := sha256.Sum256(data)
-	identifier := hex.EncodeToString(sum[:])[:16]
+	identifier := hex.EncodeToString(sum[:])
 	key := service + "/" + identifier + ext
 	url := s.cdnBase + "/" + key
 
@@ -369,9 +369,12 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, gated 
 // per-service keys are rejected.
 var rootNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
+var hashNameRe = regexp.MustCompile(`^[0-9a-f]{64}\.[a-z0-9]+$`)
+
 func validRootName(name string) (string, bool) {
 	if name == "" || len(name) > 128 || strings.Contains(name, "..") ||
-		strings.ContainsAny(name, "/\\") || !rootNameRe.MatchString(name) {
+		strings.ContainsAny(name, "/\\") || !rootNameRe.MatchString(name) ||
+		hashNameRe.MatchString(strings.ToLower(name)) {
 		return "", false
 	}
 	ext := strings.ToLower(filepath.Ext(name))
@@ -472,6 +475,104 @@ func (s *Server) handleDeleteRootFile(w http.ResponseWriter, r *http.Request, ga
 		return
 	}
 	if err := s.store.DeleteRootFile(name); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+// Named files live inside a service with an explicit filename
+// (<service>/logo.png), independent of content hash. Mutable cache.
+func (s *Server) handleUploadNamedFile(w http.ResponseWriter, r *http.Request, gated bool, service string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	data, filename, explicitName, ok := readUpload(w, r)
+	if !ok {
+		return
+	}
+	name := explicitName
+	if name == "" {
+		name = filepath.Base(filename)
+	}
+	contentType, valid := validRootName(name)
+	if !valid {
+		writeErr(w, http.StatusBadRequest, "ファイル名が不正か、拡張子が許可されていません")
+		return
+	}
+	exists, err := s.store.ServiceExists(service)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if !exists {
+		writeErr(w, http.StatusNotFound, "サービスが見つかりません")
+		return
+	}
+	existing, existed, err := s.store.GetNamedFile(service, name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	key := service + "/" + name
+	if err := s.b2.PutMutable(r.Context(), key, data, contentType); err != nil {
+		log.Printf("b2 put named %s: %v", key, err)
+		writeErr(w, http.StatusBadGateway, "ストレージへの保存に失敗しました")
+		return
+	}
+	now := time.Now().UTC()
+	meta := &RootFileMeta{
+		Name: name, Original: filepath.Base(filename), Size: int64(len(data)),
+		ContentType: contentType, URL: s.cdnBase + "/" + key,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if existed {
+		meta.CreatedAt = existing.CreatedAt
+	}
+	if err := s.store.UpsertNamedFile(service, meta); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	code := http.StatusCreated
+	if existed {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, meta)
+}
+
+func (s *Server) handleListNamedFiles(w http.ResponseWriter, r *http.Request, gated bool, service string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	files, err := s.store.ListNamedFiles(service)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleDeleteNamedFile(w http.ResponseWriter, r *http.Request, gated bool, service, name string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	if _, valid := validRootName(name); !valid {
+		writeErr(w, http.StatusBadRequest, "ファイル名が不正です")
+		return
+	}
+	if _, ok, err := s.store.GetNamedFile(service, name); err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	} else if !ok {
+		writeErr(w, http.StatusNotFound, "ファイルが見つかりません")
+		return
+	}
+	if err := s.b2.Delete(r.Context(), service+"/"+name); err != nil {
+		log.Printf("b2 delete named %s/%s: %v", service, name, err)
+		writeErr(w, http.StatusBadGateway, "ストレージからの削除に失敗しました")
+		return
+	}
+	if err := s.store.DeleteNamedFile(service, name); err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
@@ -591,6 +692,15 @@ func (s *Server) routes() http.Handler {
 		})
 		mux.HandleFunc("DELETE "+prefix+"/services/{service}/files/{identifier}", func(w http.ResponseWriter, r *http.Request) {
 			s.handleDeleteFile(w, r, gated, r.PathValue("service"), r.PathValue("identifier"))
+		})
+		mux.HandleFunc("POST "+prefix+"/services/{service}/named-files", func(w http.ResponseWriter, r *http.Request) {
+			s.handleUploadNamedFile(w, r, gated, r.PathValue("service"))
+		})
+		mux.HandleFunc("GET "+prefix+"/services/{service}/named-files", func(w http.ResponseWriter, r *http.Request) {
+			s.handleListNamedFiles(w, r, gated, r.PathValue("service"))
+		})
+		mux.HandleFunc("DELETE "+prefix+"/services/{service}/named-files/{name}", func(w http.ResponseWriter, r *http.Request) {
+			s.handleDeleteNamedFile(w, r, gated, r.PathValue("service"), r.PathValue("name"))
 		})
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

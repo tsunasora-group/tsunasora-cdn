@@ -47,6 +47,10 @@ type Store interface {
 	ListFiles(service string) ([]*FileMeta, error)
 	DeleteFile(service, identifier string) error
 	RegisteredFiles() (map[string]RegisteredFile, error)
+	UpsertNamedFile(service string, meta *RootFileMeta) error
+	ListNamedFiles(service string) ([]*RootFileMeta, error)
+	GetNamedFile(service, name string) (*RootFileMeta, bool, error)
+	DeleteNamedFile(service, name string) error
 	UpsertRootFile(meta *RootFileMeta) error
 	ListRootFiles() ([]*RootFileMeta, error)
 	GetRootFile(name string) (*RootFileMeta, bool, error)
@@ -85,7 +89,7 @@ func (s *sqlStore) migrate() error {
 		)`,
 		`CREATE TABLE IF NOT EXISTS files (
 			service VARCHAR(63) NOT NULL,
-			identifier VARCHAR(16) NOT NULL,
+			identifier VARCHAR(64) NOT NULL,
 			ext VARCHAR(16) NOT NULL,
 			original_name VARCHAR(512) NOT NULL,
 			size BIGINT NOT NULL,
@@ -104,8 +108,33 @@ func (s *sqlStore) migrate() error {
 			updated_at VARCHAR(40) NOT NULL
 		)`,
 	}
+	stmts = append(stmts, `CREATE TABLE IF NOT EXISTS named_files (
+			service VARCHAR(63) NOT NULL,
+			name VARCHAR(128) NOT NULL,
+			original_name VARCHAR(512) NOT NULL,
+			size BIGINT NOT NULL,
+			content_type VARCHAR(128) NOT NULL,
+			url VARCHAR(512) NOT NULL,
+			created_at VARCHAR(40) NOT NULL,
+			updated_at VARCHAR(40) NOT NULL,
+			PRIMARY KEY (service, name)
+		)`)
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	// Identifiers grew from 16 to full 64 hex chars; widen existing tables.
+	// SQLite ignores VARCHAR length, so only MySQL/PostgreSQL need this.
+	var alter string
+	switch s.dialect {
+	case "mysql":
+		alter = `ALTER TABLE files MODIFY identifier VARCHAR(64) NOT NULL`
+	case "postgres":
+		alter = `ALTER TABLE files ALTER COLUMN identifier TYPE VARCHAR(64)`
+	}
+	if alter != "" {
+		if _, err := s.db.Exec(alter); err != nil {
 			return err
 		}
 	}
@@ -259,7 +288,71 @@ func (s *sqlStore) RegisteredFiles() (map[string]RegisteredFile, error) {
 		}
 		out[service+"/"+identifier+ext] = RegisteredFile{Service: service, Original: original}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	named, err := s.db.Query(`SELECT service, name, original_name FROM named_files`)
+	if err != nil {
+		return nil, err
+	}
+	defer named.Close()
+	for named.Next() {
+		var service, name, original string
+		if err := named.Scan(&service, &name, &original); err != nil {
+			return nil, err
+		}
+		out[service+"/"+name] = RegisteredFile{Service: service, Original: original}
+	}
+	return out, named.Err()
+}
+
+func (s *sqlStore) UpsertNamedFile(service string, meta *RootFileMeta) error {
+	query := `INSERT INTO named_files (service, name, original_name, size, content_type, url, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+	if s.dialect == "mysql" {
+		query += ` ON DUPLICATE KEY UPDATE original_name = VALUES(original_name),
+			size = VALUES(size), content_type = VALUES(content_type),
+			url = VALUES(url), updated_at = VALUES(updated_at)`
+	} else {
+		query += ` ON CONFLICT (service, name) DO UPDATE SET original_name = excluded.original_name,
+			size = excluded.size, content_type = excluded.content_type,
+			url = excluded.url, updated_at = excluded.updated_at`
+	}
+	_, err := s.db.Exec(s.q(query), service, meta.Name, meta.Original, meta.Size,
+		meta.ContentType, meta.URL, fmtTime(meta.CreatedAt), fmtTime(meta.UpdatedAt))
+	return err
+}
+
+func (s *sqlStore) ListNamedFiles(service string) ([]*RootFileMeta, error) {
+	rows, err := s.db.Query(s.q(`SELECT `+rootFileColumns+` FROM named_files WHERE service = ? ORDER BY name`), service)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*RootFileMeta{}
+	for rows.Next() {
+		meta, err := scanRootFile(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, meta)
+	}
 	return out, rows.Err()
+}
+
+func (s *sqlStore) GetNamedFile(service, name string) (*RootFileMeta, bool, error) {
+	row := s.db.QueryRow(s.q(`SELECT `+rootFileColumns+` FROM named_files WHERE service = ? AND name = ?`), service, name)
+	meta, err := scanRootFile(row)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	return meta, err == nil, err
+}
+
+func (s *sqlStore) DeleteNamedFile(service, name string) error {
+	_, err := s.db.Exec(s.q(`DELETE FROM named_files WHERE service = ? AND name = ?`), service, name)
+	return err
 }
 
 func (s *sqlStore) UpsertRootFile(meta *RootFileMeta) error {

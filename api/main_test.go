@@ -76,7 +76,7 @@ func TestServiceAndUploadFlow(t *testing.T) {
 	}
 	var meta FileMeta
 	json.NewDecoder(resp.Body).Decode(&meta)
-	if len(meta.Identifier) != 16 || meta.URL != "https://cdn.tsunasora.com/demo/"+meta.Identifier+".txt" {
+	if len(meta.Identifier) != 64 || meta.URL != "https://cdn.tsunasora.com/demo/"+meta.Identifier+".txt" {
 		t.Fatalf("bad meta: %+v", meta)
 	}
 
@@ -282,5 +282,55 @@ func TestRootFiles(t *testing.T) {
 	}
 	if code, _ := do("DELETE", "/api/key/root/files/logo.png", "admin-test-key", nil, ""); code != http.StatusNotFound {
 		t.Fatalf("root delete again: %d", code)
+	}
+}
+
+func TestNamedFiles(t *testing.T) {
+	srv, ts := testServer(t)
+	if err := srv.store.CreateService("demo", hashKey("demo-key"), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateService("other", hashKey("other-key"), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, path, bearer, body string) (int, map[string]any) {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var data map[string]any
+		json.NewDecoder(resp.Body).Decode(&data)
+		return resp.StatusCode, data
+	}
+	// own service key can upload named file
+	code, data := do("POST", "/api/key/services/demo/named-files?filename=logo.png", "demo-key", "png")
+	if code != http.StatusCreated || data["url"] != "https://cdn.tsunasora.com/demo/logo.png" {
+		t.Fatalf("named upload: %d %v", code, data)
+	}
+	// other service key cannot
+	if code, _ := do("POST", "/api/key/services/demo/named-files?filename=x.png", "other-key", "x"); code != http.StatusForbidden {
+		t.Fatalf("other service named upload: %d", code)
+	}
+	// 64-hex name rejected (would collide with hash identifiers)
+	hashName := strings.Repeat("a", 64) + ".txt"
+	if code, _ := do("POST", "/api/key/services/demo/named-files?filename="+hashName, "demo-key", "x"); code != http.StatusBadRequest {
+		t.Fatalf("hash-like named upload: %d", code)
+	}
+	// list and delete
+	code, data = do("GET", "/api/key/services/demo/named-files", "demo-key", "")
+	if files, _ := data["files"].([]any); code != http.StatusOK || len(files) != 1 {
+		t.Fatalf("named list: %d %v", code, data)
+	}
+	if code, _ := do("DELETE", "/api/key/services/demo/named-files/logo.png", "demo-key", ""); code != http.StatusOK {
+		t.Fatalf("named delete: %d", code)
 	}
 }
