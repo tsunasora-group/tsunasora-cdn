@@ -376,7 +376,8 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, gated 
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	pending := s.deleteWithPurge(r.Context(), "file", service, meta.Original, key)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "purgePending": pending})
 }
 
 // Root files live at the bucket root with an explicit filename and are
@@ -494,8 +495,8 @@ func (s *Server) handleDeleteRootFile(w http.ResponseWriter, r *http.Request, ga
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
-	s.autoPurge(r.Context(), s.cdnBase+"/"+name)
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	pending := s.deleteWithPurge(r.Context(), "root", "", name, name)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "purgePending": pending})
 }
 
 // Named files live inside a service with an explicit filename
@@ -594,8 +595,8 @@ func (s *Server) handleDeleteNamedFile(w http.ResponseWriter, r *http.Request, g
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
-	s.autoPurge(r.Context(), s.cdnBase+"/"+service+"/"+name)
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	pending := s.deleteWithPurge(r.Context(), "named", service, name, service+"/"+name)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "purgePending": pending})
 }
 
 // handleBindNamedFile binds a named file to an existing hash file in the
@@ -713,6 +714,107 @@ func (s *Server) autoPurge(ctx context.Context, url string) {
 	}
 }
 
+// deleteWithPurge attempts to purge a just-deleted file's URL. When the
+// purge cannot be confirmed, the entry is recorded as purge-pending so
+// it stays visible until a retry succeeds or it is force-deleted.
+// Returns true when a pending entry was recorded.
+func (s *Server) deleteWithPurge(ctx context.Context, kind, service, name, path string) bool {
+	url := s.cdnBase + "/" + path
+	err := s.purgeURLs(ctx, []string{url})
+	if err == nil {
+		_ = s.store.DeletePurgePending(url)
+		return false
+	}
+	lastErr := "Cloudflare APIトークンが未設定です"
+	if err != errPurgeNotConfigured {
+		lastErr = err.Error()
+		log.Printf("purge after delete %s: %v", url, err)
+	}
+	if aerr := s.store.AddPurgePending(&PurgePending{
+		URL: url, Path: path, Kind: kind, Service: service, Name: name,
+		DeletedAt: time.Now().UTC(), LastError: lastErr,
+	}); aerr != nil {
+		log.Printf("record purge pending %s: %v", url, aerr)
+	}
+	return true
+}
+
+func (s *Server) handleListPurgePending(w http.ResponseWriter, r *http.Request, gated bool) {
+	if !s.authorizeAdmin(w, r, gated) {
+		return
+	}
+	items, err := s.store.ListPurgePending()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "purgeConfigured": s.cfToken != "" && s.cfZoneID != ""})
+}
+
+func (s *Server) handleRetryPurgePending(w http.ResponseWriter, r *http.Request, gated bool) {
+	if !s.authorizeAdmin(w, r, gated) {
+		return
+	}
+	var body struct {
+		URLs []string `json:"urls"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+	items, err := s.store.ListPurgePending()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	want := map[string]bool{}
+	for _, u := range body.URLs {
+		want[u] = true
+	}
+	var targets []string
+	for _, it := range items {
+		if len(want) == 0 || want[it.URL] {
+			targets = append(targets, it.URL)
+		}
+	}
+	if len(targets) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"purged": []string{}, "remaining": items})
+		return
+	}
+	if err := s.purgeURLs(r.Context(), targets); err != nil {
+		if err == errPurgeNotConfigured {
+			writeErr(w, http.StatusServiceUnavailable, "Cloudflare APIトークンが未設定のためパージを確認できません。リストに残ります")
+			return
+		}
+		log.Printf("retry purge pending: %v", err)
+		writeErr(w, http.StatusBadGateway, "Cloudflareへのパージに失敗しました。リストに残ります")
+		return
+	}
+	for _, u := range targets {
+		_ = s.store.DeletePurgePending(u)
+	}
+	remaining, _ := s.store.ListPurgePending()
+	writeJSON(w, http.StatusOK, map[string]any{"purged": targets, "remaining": remaining})
+}
+
+func (s *Server) handleForceDeletePurgePending(w http.ResponseWriter, r *http.Request, gated bool) {
+	if !s.authorizeAdmin(w, r, gated) {
+		return
+	}
+	var body struct {
+		URLs []string `json:"urls"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || len(body.URLs) == 0 {
+		writeErr(w, http.StatusBadRequest, "urls を指定してください")
+		return
+	}
+	for _, u := range body.URLs {
+		if err := s.store.DeletePurgePending(u); err != nil {
+			writeErr(w, http.StatusInternalServerError, "削除に失敗しました")
+			return
+		}
+	}
+	remaining, _ := s.store.ListPurgePending()
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": body.URLs, "remaining": remaining})
+}
+
 func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request, gated bool) {
 	if !s.authorizeAdmin(w, r, gated) {
 		return
@@ -738,6 +840,9 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request, gated bool)
 		log.Printf("purge: %v", err)
 		writeErr(w, http.StatusBadGateway, "Cloudflareへのパージに失敗しました")
 		return
+	}
+	for _, u := range body.URLs {
+		_ = s.store.DeletePurgePending(u)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"purged": body.URLs})
 }
@@ -834,6 +939,15 @@ func (s *Server) routes() http.Handler {
 		})
 		mux.HandleFunc("POST "+prefix+"/purge", func(w http.ResponseWriter, r *http.Request) {
 			s.handlePurge(w, r, gated)
+		})
+		mux.HandleFunc("GET "+prefix+"/purge-pending", func(w http.ResponseWriter, r *http.Request) {
+			s.handleListPurgePending(w, r, gated)
+		})
+		mux.HandleFunc("POST "+prefix+"/purge-pending/retry", func(w http.ResponseWriter, r *http.Request) {
+			s.handleRetryPurgePending(w, r, gated)
+		})
+		mux.HandleFunc("POST "+prefix+"/purge-pending/force-delete", func(w http.ResponseWriter, r *http.Request) {
+			s.handleForceDeletePurgePending(w, r, gated)
 		})
 		mux.HandleFunc("GET "+prefix+"/bucket/files", func(w http.ResponseWriter, r *http.Request) {
 			s.handleBucketFiles(w, r, gated)

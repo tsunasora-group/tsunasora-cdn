@@ -68,6 +68,7 @@ https://cdn.tsunasora.com/<ファイル名>
 - `DELETE /api/root/files/{name}` — ルートファイルの削除（管理者のみ）
 - `POST /api/services/{service}/named-files` — 名前指定ファイルのアップロード／上書き
 - `POST /api/purge` — Cloudflareキャッシュパージ（管理者のみ、要CF_API_TOKEN/CF_ZONE_ID。ルート／名前指定の変更時は自動パージ）
+- 削除時はパージも試み、確認できない場合（トークン未設定・失敗）は「パージ未確認」として残る。`GET /api/purge-pending` 一覧、`POST /api/purge-pending/retry` 再試行、`POST /api/purge-pending/force-delete` 完全削除（いずれも管理者のみ）。管理画面ではチェックボックスで一括削除・一括パージできる
 - `POST /api/services/{service}/named-files/bind` — アップロード済みハッシュファイルへのバインド（`{"name":"logo.png","identifier":"<64桁>"}`、再バインドで差し替え）
 - `GET /api/services/{service}/named-files` — 名前指定ファイル一覧
 - `DELETE /api/services/{service}/named-files/{name}` — 名前指定ファイルの削除

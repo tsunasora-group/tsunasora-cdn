@@ -28,6 +28,19 @@ type ServiceSummary struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
+// PurgePending is a deleted file whose cache purge could not be
+// confirmed (CF token unconfigured or purge failed). It stays listed
+// until a purge retry succeeds or it is force-deleted.
+type PurgePending struct {
+	URL       string    `json:"url"`
+	Path      string    `json:"path"`
+	Kind      string    `json:"kind"` // file | named | root
+	Service   string    `json:"service,omitempty"`
+	Name      string    `json:"name"`
+	DeletedAt time.Time `json:"deletedAt"`
+	LastError string    `json:"lastError,omitempty"`
+}
+
 type RegisteredFile struct {
 	Service  string
 	Original string
@@ -56,6 +69,9 @@ type Store interface {
 	ListRootFiles() ([]*RootFileMeta, error)
 	GetRootFile(name string) (*RootFileMeta, bool, error)
 	DeleteRootFile(name string) error
+	AddPurgePending(p *PurgePending) error
+	ListPurgePending() ([]*PurgePending, error)
+	DeletePurgePending(url string) error
 	Close() error
 }
 
@@ -119,6 +135,15 @@ func (s *sqlStore) migrate() error {
 			created_at VARCHAR(40) NOT NULL,
 			updated_at VARCHAR(40) NOT NULL,
 			PRIMARY KEY (service, name)
+		)`)
+	stmts = append(stmts, `CREATE TABLE IF NOT EXISTS purge_pending (
+			url VARCHAR(512) PRIMARY KEY,
+			path VARCHAR(512) NOT NULL,
+			kind VARCHAR(16) NOT NULL,
+			service VARCHAR(63) NOT NULL DEFAULT '',
+			name VARCHAR(512) NOT NULL,
+			deleted_at VARCHAR(40) NOT NULL,
+			last_error VARCHAR(512) NOT NULL DEFAULT ''
 		)`)
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -443,6 +468,46 @@ func (s *sqlStore) GetRootFile(name string) (*RootFileMeta, bool, error) {
 
 func (s *sqlStore) DeleteRootFile(name string) error {
 	_, err := s.db.Exec(s.q(`DELETE FROM root_files WHERE name = ?`), name)
+	return err
+}
+
+func (s *sqlStore) AddPurgePending(p *PurgePending) error {
+	query := `INSERT INTO purge_pending (url, path, kind, service, name, deleted_at, last_error)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`
+	if s.dialect == "mysql" {
+		query += ` ON DUPLICATE KEY UPDATE path = VALUES(path), kind = VALUES(kind),
+			service = VALUES(service), name = VALUES(name),
+			deleted_at = VALUES(deleted_at), last_error = VALUES(last_error)`
+	} else {
+		query += ` ON CONFLICT (url) DO UPDATE SET path = excluded.path, kind = excluded.kind,
+			service = excluded.service, name = excluded.name,
+			deleted_at = excluded.deleted_at, last_error = excluded.last_error`
+	}
+	_, err := s.db.Exec(s.q(query), p.URL, p.Path, p.Kind, p.Service, p.Name, fmtTime(p.DeletedAt), p.LastError)
+	return err
+}
+
+func (s *sqlStore) ListPurgePending() ([]*PurgePending, error) {
+	rows, err := s.db.Query(`SELECT url, path, kind, service, name, deleted_at, last_error FROM purge_pending ORDER BY deleted_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*PurgePending{}
+	for rows.Next() {
+		var p PurgePending
+		var deleted string
+		if err := rows.Scan(&p.URL, &p.Path, &p.Kind, &p.Service, &p.Name, &deleted, &p.LastError); err != nil {
+			return nil, err
+		}
+		p.DeletedAt = parseTime(deleted)
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) DeletePurgePending(url string) error {
+	_, err := s.db.Exec(s.q(`DELETE FROM purge_pending WHERE url = ?`), url)
 	return err
 }
 

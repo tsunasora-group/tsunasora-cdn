@@ -447,3 +447,79 @@ func TestPurge(t *testing.T) {
 		t.Fatalf("cf call path=%q auth=%q", gotPath, gotAuth)
 	}
 }
+
+func TestPurgePendingAfterDelete(t *testing.T) {
+	srv, ts := testServer(t)
+	admin := func(method, path, body string) (int, map[string]any) {
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer admin-test-key")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	if code, _ := admin("POST", "/api/key/services", `{"name":"demo"}`); code != 201 {
+		t.Fatalf("create service = %d", code)
+	}
+	// Upload then delete with no CF token: purge unconfirmed -> pending.
+	req, _ := http.NewRequest("POST", ts.URL+"/api/key/services/demo/files?filename=a.txt", strings.NewReader("hello"))
+	req.Header.Set("Authorization", "Bearer admin-test-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("upload = %v %d", err, resp.StatusCode)
+	}
+	var meta FileMeta
+	json.NewDecoder(resp.Body).Decode(&meta)
+	resp.Body.Close()
+	code, del := admin("DELETE", "/api/key/services/demo/files/"+meta.Identifier, "")
+	if code != 200 || del["purgePending"] != true {
+		t.Fatalf("delete = %d %+v", code, del)
+	}
+	code, list := admin("GET", "/api/key/purge-pending", "")
+	items, _ := list["items"].([]any)
+	if code != 200 || len(items) != 1 {
+		t.Fatalf("pending list = %d %+v", code, list)
+	}
+	// Retry without token: 503, entry remains.
+	if code, _ := admin("POST", "/api/key/purge-pending/retry", `{}`); code != 503 {
+		t.Fatalf("retry unconfigured = %d", code)
+	}
+	if _, list := admin("GET", "/api/key/purge-pending", ""); len(list["items"].([]any)) != 1 {
+		t.Fatalf("pending after failed retry = %+v", list)
+	}
+	// Force delete removes it completely.
+	body, _ := json.Marshal(map[string]any{"urls": []string{meta.URL}})
+	if code, _ := admin("POST", "/api/key/purge-pending/force-delete", string(body)); code != 200 {
+		t.Fatalf("force delete = %d", code)
+	}
+	if _, list := admin("GET", "/api/key/purge-pending", ""); len(list["items"].([]any)) != 0 {
+		t.Fatalf("pending after force delete = %+v", list)
+	}
+	// With CF configured, delete purges and records no pending.
+	cf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer cf.Close()
+	srv.cfToken, srv.cfZoneID, srv.cfAPI = "tok", "zone", cf.URL
+	req, _ = http.NewRequest("POST", ts.URL+"/api/key/services/demo/files?filename=b.txt", strings.NewReader("world"))
+	req.Header.Set("Authorization", "Bearer admin-test-key")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("upload2 = %v %d", err, resp.StatusCode)
+	}
+	json.NewDecoder(resp.Body).Decode(&meta)
+	resp.Body.Close()
+	code, del = admin("DELETE", "/api/key/services/demo/files/"+meta.Identifier, "")
+	if code != 200 || del["purgePending"] != false {
+		t.Fatalf("delete with purge = %d %+v", code, del)
+	}
+	if _, list := admin("GET", "/api/key/purge-pending", ""); len(list["items"].([]any)) != 0 {
+		t.Fatalf("pending after confirmed purge = %+v", list)
+	}
+}
