@@ -26,7 +26,7 @@ spec:
     spec:
       containers:
         - name: api
-          image: ghcr.io/tsunasora-group/tsunasora-cdn-api:ef674a7bafcfcbd4ce08a465448ebdbdd472f777
+          image: ghcr.io/tsunasora-group/tsunasora-cdn-api:5552710755758486419f50d43f35c71c9ed04c17
           imagePullPolicy: IfNotPresent
           ports: [{ containerPort: 8080 }]
           env:
