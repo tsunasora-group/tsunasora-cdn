@@ -268,6 +268,22 @@ export default function App() {
     }
   }
 
+  const [notice, setNotice] = useState("");
+  async function purge(url: string) {
+    setError("");
+    setNotice("");
+    try {
+      await api("/api/purge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ urls: [url] }),
+      });
+      setNotice(`キャッシュをパージしました: ${url}`);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
   async function removeRoot(file: RootFile) {
     if (!confirm(`${file.name} を削除しますか。配信URLも使えなくなります。`)) return;
     setError("");
@@ -343,6 +359,11 @@ export default function App() {
         ファイルは内容ハッシュ（SHA-256全体）の識別子で cdn.tsunasora.com から配信されます。名前指定の固定ファイルも置けます。
       </p>
 
+      {notice && (
+        <p className="notice" role="status">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -464,6 +485,9 @@ export default function App() {
                         <button className="button secondary" onClick={() => navigator.clipboard.writeText(f.url)}>
                           URLをコピー
                         </button>
+                        <button className="button secondary" onClick={() => void purge(f.url)}>
+                          パージ
+                        </button>
                         <button className="button danger" onClick={() => void remove(f)}>
                           削除
                         </button>
@@ -571,6 +595,9 @@ export default function App() {
                         <button className="button secondary" onClick={() => navigator.clipboard.writeText(f.url)}>
                           URLをコピー
                         </button>
+                        <button className="button secondary" onClick={() => void purge(f.url)}>
+                          パージ
+                        </button>
                         <button className="button danger" onClick={() => void removeNamed(f)}>
                           削除
                         </button>
@@ -656,6 +683,9 @@ export default function App() {
                       <div className="row nowrap">
                         <button className="button secondary" onClick={() => navigator.clipboard.writeText(f.url)}>
                           URLをコピー
+                        </button>
+                        <button className="button secondary" onClick={() => void purge(f.url)}>
+                          パージ
                         </button>
                         <button className="button danger" onClick={() => void removeRoot(f)}>
                           削除

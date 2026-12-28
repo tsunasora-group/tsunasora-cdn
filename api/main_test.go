@@ -403,3 +403,47 @@ func TestBindNamedFile(t *testing.T) {
 		t.Fatalf("delete file after unbind = %d", code)
 	}
 }
+
+func TestPurge(t *testing.T) {
+	srv, ts := testServer(t)
+	do := func(token, body string) int {
+		req, _ := http.NewRequest("POST", ts.URL+"/api/key/purge", strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	// Token not configured: clear 503 for admin, 401 unauthenticated.
+	if code := do("", `{"urls":["https://cdn.tsunasora.com/logo.png"]}`); code != 401 {
+		t.Fatalf("unauth purge = %d", code)
+	}
+	if code := do("admin-test-key", `{"urls":["https://cdn.tsunasora.com/logo.png"]}`); code != 503 {
+		t.Fatalf("unconfigured purge = %d", code)
+	}
+	// Mock Cloudflare endpoint.
+	var gotPath, gotAuth string
+	cf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer cf.Close()
+	srv.cfToken = "cf-test-token"
+	srv.cfZoneID = "zone123"
+	srv.cfAPI = cf.URL
+	if code := do("admin-test-key", `{"urls":["https://example.com/x.png"]}`); code != 400 {
+		t.Fatalf("foreign url purge = %d", code)
+	}
+	if code := do("admin-test-key", `{"urls":["https://cdn.tsunasora.com/logo.png"]}`); code != 200 {
+		t.Fatalf("purge = %d", code)
+	}
+	if gotPath != "/zones/zone123/purge_cache" || gotAuth != "Bearer cf-test-token" {
+		t.Fatalf("cf call path=%q auth=%q", gotPath, gotAuth)
+	}
+}

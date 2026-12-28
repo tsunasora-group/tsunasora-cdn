@@ -2,6 +2,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -70,6 +72,9 @@ type Server struct {
 	b2       *B2
 	adminKey string
 	cdnBase  string
+	cfToken  string
+	cfZoneID string
+	cfAPI    string // base URL, overridable in tests
 }
 
 func hashKey(key string) string {
@@ -445,6 +450,7 @@ func (s *Server) handleUploadRootFile(w http.ResponseWriter, r *http.Request, ga
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
+	s.autoPurge(r.Context(), meta.URL)
 	code := http.StatusCreated
 	if existed {
 		code = http.StatusOK
@@ -488,6 +494,7 @@ func (s *Server) handleDeleteRootFile(w http.ResponseWriter, r *http.Request, ga
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
+	s.autoPurge(r.Context(), s.cdnBase+"/"+name)
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
@@ -543,6 +550,7 @@ func (s *Server) handleUploadNamedFile(w http.ResponseWriter, r *http.Request, g
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
+	s.autoPurge(r.Context(), meta.URL)
 	code := http.StatusCreated
 	if existed {
 		code = http.StatusOK
@@ -586,6 +594,7 @@ func (s *Server) handleDeleteNamedFile(w http.ResponseWriter, r *http.Request, g
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
+	s.autoPurge(r.Context(), s.cdnBase+"/"+service+"/"+name)
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
@@ -658,11 +667,79 @@ func (s *Server) handleBindNamedFile(w http.ResponseWriter, r *http.Request, gat
 		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
 		return
 	}
+	s.autoPurge(r.Context(), meta.URL)
 	code := http.StatusCreated
 	if existed {
 		code = http.StatusOK
 	}
 	writeJSON(w, code, meta)
+}
+
+// purgeURLs asks Cloudflare to purge the given URLs from cache.
+// Returns errPurgeNotConfigured when CF_API_TOKEN/CF_ZONE_ID are unset.
+var errPurgeNotConfigured = fmt.Errorf("purge not configured")
+
+func (s *Server) purgeURLs(ctx context.Context, urls []string) error {
+	if s.cfToken == "" || s.cfZoneID == "" {
+		return errPurgeNotConfigured
+	}
+	body, _ := json.Marshal(map[string]any{"files": urls})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		s.cfAPI+"/zones/"+s.cfZoneID+"/purge_cache", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("cloudflare purge: status %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+// autoPurge best-effort purges one CDN URL after a mutable file changes.
+// Failures (including unconfigured token) are logged, never fatal.
+func (s *Server) autoPurge(ctx context.Context, url string) {
+	if err := s.purgeURLs(ctx, []string{url}); err != nil {
+		if err != errPurgeNotConfigured {
+			log.Printf("auto purge %s: %v", url, err)
+		}
+	}
+}
+
+func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request, gated bool) {
+	if !s.authorizeAdmin(w, r, gated) {
+		return
+	}
+	var body struct {
+		URLs []string `json:"urls"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || len(body.URLs) == 0 {
+		writeErr(w, http.StatusBadRequest, "urls を指定してください")
+		return
+	}
+	for _, u := range body.URLs {
+		if !strings.HasPrefix(u, s.cdnBase+"/") {
+			writeErr(w, http.StatusBadRequest, "cdn.tsunasora.com のURLだけパージできます")
+			return
+		}
+	}
+	if err := s.purgeURLs(r.Context(), body.URLs); err != nil {
+		if err == errPurgeNotConfigured {
+			writeErr(w, http.StatusServiceUnavailable, "Cloudflare APIトークンが未設定のためパージできません（CF_API_TOKEN / CF_ZONE_ID）")
+			return
+		}
+		log.Printf("purge: %v", err)
+		writeErr(w, http.StatusBadGateway, "Cloudflareへのパージに失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"purged": body.URLs})
 }
 
 // Reserved bucket keys belong to the cdn.tsunasora.com service page itself.
@@ -755,6 +832,9 @@ func (s *Server) routes() http.Handler {
 		mux.HandleFunc("GET "+prefix+"/services", func(w http.ResponseWriter, r *http.Request) {
 			s.handleListServices(w, r, gated)
 		})
+		mux.HandleFunc("POST "+prefix+"/purge", func(w http.ResponseWriter, r *http.Request) {
+			s.handlePurge(w, r, gated)
+		})
 		mux.HandleFunc("GET "+prefix+"/bucket/files", func(w http.ResponseWriter, r *http.Request) {
 			s.handleBucketFiles(w, r, gated)
 		})
@@ -829,6 +909,9 @@ func main() {
 	srv := &Server{
 		store: store, b2: b2,
 		adminKey: os.Getenv("ADMIN_API_KEY"),
+		cfToken:  os.Getenv("CF_API_TOKEN"),
+		cfZoneID: os.Getenv("CF_ZONE_ID"),
+		cfAPI:    envOr("CF_API_BASE", "https://api.cloudflare.com/client/v4"),
 		cdnBase:  strings.TrimRight(envOr("CDN_BASE_URL", "https://cdn.tsunasora.com"), "/"),
 	}
 	addr := ":" + envOr("PORT", "8080")
