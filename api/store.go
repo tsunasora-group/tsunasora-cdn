@@ -51,6 +51,7 @@ type Store interface {
 	ListNamedFiles(service string) ([]*RootFileMeta, error)
 	GetNamedFile(service, name string) (*RootFileMeta, bool, error)
 	DeleteNamedFile(service, name string) error
+	CountBindings(service, identifier string) (int, error)
 	UpsertRootFile(meta *RootFileMeta) error
 	ListRootFiles() ([]*RootFileMeta, error)
 	GetRootFile(name string) (*RootFileMeta, bool, error)
@@ -135,6 +136,14 @@ func (s *sqlStore) migrate() error {
 	}
 	if alter != "" {
 		if _, err := s.db.Exec(alter); err != nil {
+			return err
+		}
+	}
+	// named_files.bound_identifier: hash identifier a named file binds to
+	// ('' for direct uploads). Ignore "already exists" style errors.
+	if _, err := s.db.Exec(`ALTER TABLE named_files ADD COLUMN bound_identifier VARCHAR(64) NOT NULL DEFAULT ''`); err != nil {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "duplicate") && !strings.Contains(msg, "already exists") {
 			return err
 		}
 	}
@@ -308,31 +317,37 @@ func (s *sqlStore) RegisteredFiles() (map[string]RegisteredFile, error) {
 }
 
 func (s *sqlStore) UpsertNamedFile(service string, meta *RootFileMeta) error {
-	query := `INSERT INTO named_files (service, name, original_name, size, content_type, url, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+	query := `INSERT INTO named_files (service, name, original_name, size, content_type, url, created_at, updated_at, bound_identifier)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if s.dialect == "mysql" {
 		query += ` ON DUPLICATE KEY UPDATE original_name = VALUES(original_name),
 			size = VALUES(size), content_type = VALUES(content_type),
-			url = VALUES(url), updated_at = VALUES(updated_at)`
+			url = VALUES(url), updated_at = VALUES(updated_at), bound_identifier = VALUES(bound_identifier)`
 	} else {
 		query += ` ON CONFLICT (service, name) DO UPDATE SET original_name = excluded.original_name,
 			size = excluded.size, content_type = excluded.content_type,
-			url = excluded.url, updated_at = excluded.updated_at`
+			url = excluded.url, updated_at = excluded.updated_at, bound_identifier = excluded.bound_identifier`
 	}
 	_, err := s.db.Exec(s.q(query), service, meta.Name, meta.Original, meta.Size,
-		meta.ContentType, meta.URL, fmtTime(meta.CreatedAt), fmtTime(meta.UpdatedAt))
+		meta.ContentType, meta.URL, fmtTime(meta.CreatedAt), fmtTime(meta.UpdatedAt), meta.BoundIdentifier)
 	return err
 }
 
+func (s *sqlStore) CountBindings(service, identifier string) (int, error) {
+	var n int
+	err := s.db.QueryRow(s.q(`SELECT COUNT(*) FROM named_files WHERE service = ? AND bound_identifier = ?`), service, identifier).Scan(&n)
+	return n, err
+}
+
 func (s *sqlStore) ListNamedFiles(service string) ([]*RootFileMeta, error) {
-	rows, err := s.db.Query(s.q(`SELECT `+rootFileColumns+` FROM named_files WHERE service = ? ORDER BY name`), service)
+	rows, err := s.db.Query(s.q(`SELECT `+namedFileColumns+` FROM named_files n LEFT JOIN files f ON f.service = n.service AND f.identifier = n.bound_identifier WHERE n.service = ? ORDER BY n.name`), service)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []*RootFileMeta{}
 	for rows.Next() {
-		meta, err := scanRootFile(rows)
+		meta, err := scanNamedFile(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -342,8 +357,8 @@ func (s *sqlStore) ListNamedFiles(service string) ([]*RootFileMeta, error) {
 }
 
 func (s *sqlStore) GetNamedFile(service, name string) (*RootFileMeta, bool, error) {
-	row := s.db.QueryRow(s.q(`SELECT `+rootFileColumns+` FROM named_files WHERE service = ? AND name = ?`), service, name)
-	meta, err := scanRootFile(row)
+	row := s.db.QueryRow(s.q(`SELECT `+namedFileColumns+` FROM named_files n LEFT JOIN files f ON f.service = n.service AND f.identifier = n.bound_identifier WHERE n.service = ? AND n.name = ?`), service, name)
+	meta, err := scanNamedFile(row)
 	if err == sql.ErrNoRows {
 		return nil, false, nil
 	}
@@ -385,6 +400,20 @@ func scanRootFile(rows interface{ Scan(...any) error }) (*RootFileMeta, error) {
 }
 
 const rootFileColumns = `name, original_name, size, content_type, url, created_at, updated_at`
+
+const namedFileColumns = `n.name, n.original_name, n.size, n.content_type, n.url, n.created_at, n.updated_at, n.bound_identifier, COALESCE(f.original_name, '')`
+
+func scanNamedFile(rows interface{ Scan(...any) error }) (*RootFileMeta, error) {
+	var m RootFileMeta
+	var created, updated string
+	err := rows.Scan(&m.Name, &m.Original, &m.Size, &m.ContentType, &m.URL, &created, &updated, &m.BoundIdentifier, &m.BoundOriginal)
+	if err != nil {
+		return nil, err
+	}
+	m.CreatedAt = parseTime(created)
+	m.UpdatedAt = parseTime(updated)
+	return &m, nil
+}
 
 func (s *sqlStore) ListRootFiles() ([]*RootFileMeta, error) {
 	rows, err := s.db.Query(`SELECT ` + rootFileColumns + ` FROM root_files ORDER BY name`)

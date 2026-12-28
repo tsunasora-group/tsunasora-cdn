@@ -60,6 +60,9 @@ type RootFileMeta struct {
 	URL         string    `json:"url"`
 	CreatedAt   time.Time `json:"createdAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+	// BoundIdentifier is set when a named file binds to a hash file.
+	BoundIdentifier string `json:"boundIdentifier,omitempty"`
+	BoundOriginal   string `json:"boundOriginalName,omitempty"`
 }
 
 type Server struct {
@@ -350,6 +353,13 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, gated 
 		writeErr(w, http.StatusNotFound, "ファイルが見つかりません")
 		return
 	}
+	if n, err := s.store.CountBindings(service, identifier); err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	} else if n > 0 {
+		writeErr(w, http.StatusConflict, "このファイルは名前指定ファイルにバインドされているため削除できません。先にバインドを解除してください")
+		return
+	}
 	key := service + "/" + identifier + meta.Ext
 
 	if err := s.b2.Delete(r.Context(), key); err != nil {
@@ -579,6 +589,82 @@ func (s *Server) handleDeleteNamedFile(w http.ResponseWriter, r *http.Request, g
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+// handleBindNamedFile binds a named file to an existing hash file in the
+// same service: B2 object copy at <service>/<name>, metadata records the
+// bound identifier. Rebinding overwrites the copy.
+func (s *Server) handleBindNamedFile(w http.ResponseWriter, r *http.Request, gated bool, service string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	var body struct {
+		Name       string `json:"name"`
+		Identifier string `json:"identifier"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "JSONが不正です")
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	contentType, valid := validRootName(name)
+	if !valid {
+		writeErr(w, http.StatusBadRequest, "指定名が不正か、拡張子が許可されていません")
+		return
+	}
+	exists, err := s.store.ServiceExists(service)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if !exists {
+		writeErr(w, http.StatusNotFound, "サービスが見つかりません")
+		return
+	}
+	target, ok, err := s.store.GetFile(service, strings.TrimSpace(body.Identifier))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, "対象ファイルが見つかりません")
+		return
+	}
+	if strings.ToLower(filepath.Ext(name)) != target.Ext {
+		writeErr(w, http.StatusBadRequest, "指定名の拡張子は対象ファイルと同じにしてください")
+		return
+	}
+	existing, existed, err := s.store.GetNamedFile(service, name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	srcKey := service + "/" + target.Identifier + target.Ext
+	dstKey := service + "/" + name
+	if err := s.b2.CopyMutable(r.Context(), srcKey, dstKey, contentType); err != nil {
+		log.Printf("b2 copy %s -> %s: %v", srcKey, dstKey, err)
+		writeErr(w, http.StatusBadGateway, "ストレージへの保存に失敗しました")
+		return
+	}
+	now := time.Now().UTC()
+	meta := &RootFileMeta{
+		Name: name, Original: target.Original, Size: target.Size,
+		ContentType: contentType, URL: s.cdnBase + "/" + dstKey,
+		CreatedAt: now, UpdatedAt: now,
+		BoundIdentifier: target.Identifier, BoundOriginal: target.Original,
+	}
+	if existed {
+		meta.CreatedAt = existing.CreatedAt
+	}
+	if err := s.store.UpsertNamedFile(service, meta); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	code := http.StatusCreated
+	if existed {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, meta)
+}
+
 // Reserved bucket keys belong to the cdn.tsunasora.com service page itself.
 func isReservedKey(name string) bool {
 	switch name {
@@ -698,6 +784,9 @@ func (s *Server) routes() http.Handler {
 		})
 		mux.HandleFunc("GET "+prefix+"/services/{service}/named-files", func(w http.ResponseWriter, r *http.Request) {
 			s.handleListNamedFiles(w, r, gated, r.PathValue("service"))
+		})
+		mux.HandleFunc("POST "+prefix+"/services/{service}/named-files/bind", func(w http.ResponseWriter, r *http.Request) {
+			s.handleBindNamedFile(w, r, gated, r.PathValue("service"))
 		})
 		mux.HandleFunc("DELETE "+prefix+"/services/{service}/named-files/{name}", func(w http.ResponseWriter, r *http.Request) {
 			s.handleDeleteNamedFile(w, r, gated, r.PathValue("service"), r.PathValue("name"))

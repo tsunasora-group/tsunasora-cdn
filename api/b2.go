@@ -81,6 +81,10 @@ func (b *B2) doQuery(ctx context.Context, method, key string, query url.Values, 
 }
 
 func (b *B2) doQueryCache(ctx context.Context, method, key string, query url.Values, body []byte, contentType, cacheControl string) ([]byte, error) {
+	return b.doExtra(ctx, method, key, query, body, contentType, cacheControl, nil)
+}
+
+func (b *B2) doExtra(ctx context.Context, method, key string, query url.Values, body []byte, contentType, cacheControl string, extra map[string]string) ([]byte, error) {
 	host := b.bucket + "." + b.endpoint
 	reqURL := "https://" + host + "/" + key
 	if len(query) > 0 {
@@ -113,6 +117,19 @@ func (b *B2) doQueryCache(ctx context.Context, method, key string, query url.Val
 		canonicalHeaders = "cache-control:" + cacheControl + "\n" +
 			"content-type:" + contentType + "\n" + canonicalHeaders
 		signedHeaders = "cache-control;content-type;" + signedHeaders
+	}
+	if len(extra) > 0 {
+		keys := make([]string, 0, len(extra))
+		for k := range extra { keys = append(keys, k) }
+		sort.Strings(keys)
+		var eh, names strings.Builder
+		for _, k := range keys {
+			req.Header.Set(k, extra[k])
+			eh.WriteString(strings.ToLower(k) + ":" + extra[k] + "\n")
+			names.WriteString(strings.ToLower(k) + ";")
+		}
+		canonicalHeaders = eh.String() + canonicalHeaders
+		signedHeaders = names.String() + signedHeaders
 	}
 	canonicalRequest := strings.Join([]string{
 		method, "/" + key, canonicalQuery(query), canonicalHeaders, signedHeaders, payloadHash,
@@ -200,4 +217,15 @@ func (b *B2) List(ctx context.Context) ([]BucketObject, error) {
 		}
 		token = res.NextContinuationToken
 	}
+}
+
+// CopyMutable copies an object within the bucket (S3 CopyObject) with
+// replaced metadata: mutable cache lifetime and the given content type.
+func (b *B2) CopyMutable(ctx context.Context, srcKey, dstKey, contentType string) error {
+	extra := map[string]string{
+		"X-Amz-Copy-Source":        "/" + b.bucket + "/" + srcKey,
+		"X-Amz-Metadata-Directive": "REPLACE",
+	}
+	_, err := b.doExtra(ctx, http.MethodPut, dstKey, nil, nil, contentType, "public, max-age=3600", extra)
+	return err
 }

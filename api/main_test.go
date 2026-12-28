@@ -334,3 +334,72 @@ func TestNamedFiles(t *testing.T) {
 		t.Fatalf("named delete: %d", code)
 	}
 }
+
+func TestBindNamedFile(t *testing.T) {
+	_, ts := testServer(t)
+	do := func(method, path, token, body string) (int, map[string]any) {
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	_, svc := do("POST", "/api/key/services", "admin-test-key", `{"name":"frex"}`)
+	key, _ := svc["apiKey"].(string)
+	_, svc2 := do("POST", "/api/key/services", "admin-test-key", `{"name":"other"}`)
+	otherKey, _ := svc2["apiKey"].(string)
+
+	// Upload a hash file via raw body.
+	req, _ := http.NewRequest("POST", ts.URL+"/api/key/services/frex/files?filename=logo.png", strings.NewReader("PNGDATA"))
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&meta)
+	resp.Body.Close()
+	identifier, _ := meta["identifier"].(string)
+	if len(identifier) != 64 {
+		t.Fatalf("identifier = %q", identifier)
+	}
+
+	// Unauthenticated and other-service key are rejected.
+	if code, _ := do("POST", "/api/key/services/frex/named-files/bind", "", `{"name":"logo.png","identifier":"`+identifier+`"}`); code != 401 {
+		t.Fatalf("unauth bind = %d", code)
+	}
+	if code, _ := do("POST", "/api/key/services/frex/named-files/bind", otherKey, `{"name":"logo.png","identifier":"`+identifier+`"}`); code != 403 {
+		t.Fatalf("other service bind = %d", code)
+	}
+	// Extension mismatch and unknown identifier.
+	if code, _ := do("POST", "/api/key/services/frex/named-files/bind", key, `{"name":"logo.txt","identifier":"`+identifier+`"}`); code != 400 {
+		t.Fatalf("ext mismatch = %d", code)
+	}
+	if code, _ := do("POST", "/api/key/services/frex/named-files/bind", key, `{"name":"logo.png","identifier":"`+strings.Repeat("0", 64)+`"}`); code != 404 {
+		t.Fatalf("unknown identifier = %d", code)
+	}
+	// Bind succeeds and list shows bound info.
+	code, bound := do("POST", "/api/key/services/frex/named-files/bind", key, `{"name":"logo.png","identifier":"`+identifier+`"}`)
+	if code != 201 || bound["boundIdentifier"] != identifier || bound["boundOriginalName"] != "logo.png" {
+		t.Fatalf("bind = %d %+v", code, bound)
+	}
+	// Deleting the bound hash file conflicts.
+	if code, _ := do("DELETE", "/api/key/services/frex/files/"+identifier, key, ""); code != 409 {
+		t.Fatalf("delete bound file = %d", code)
+	}
+	// Delete binding, then hash file can be deleted.
+	if code, _ := do("DELETE", "/api/key/services/frex/named-files/logo.png", key, ""); code != 200 {
+		t.Fatalf("delete binding = %d", code)
+	}
+	if code, _ := do("DELETE", "/api/key/services/frex/files/"+identifier, key, ""); code != 200 {
+		t.Fatalf("delete file after unbind = %d", code)
+	}
+}

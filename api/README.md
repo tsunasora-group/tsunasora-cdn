@@ -38,7 +38,8 @@
 | GET | `/api/root/files` | ルートファイル一覧（管理者のみ） |
 | DELETE | `/api/root/files/{name}` | ルートファイルの削除（管理者のみ） |
 | POST | `/api/services/{service}/named-files` | 名前指定ファイルのアップロード／上書き。`<サービス>/<ファイル名>` で配信、キャッシュ1時間。64文字の16進数名はハッシュ識別子と衝突するため不可 |
-| GET | `/api/services/{service}/named-files` | 名前指定ファイル一覧 |
+| POST | `/api/services/{service}/named-files/bind` | ハッシュファイルへのバインド。再バインドで差し替え、バインド中の実体は削除不可（409） |
+| GET | `/api/services/{service}/named-files` | 名前指定ファイル一覧（バインド先情報付き） |
 | DELETE | `/api/services/{service}/named-files/{name}` | 名前指定ファイルの削除 |
 | GET | `/healthz` | ヘルスチェック |
 

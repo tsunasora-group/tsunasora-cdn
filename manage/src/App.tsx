@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 type Service = { name: string; fileCount: number; createdAt: string };
 type RootFile = {
   name: string;
+  boundIdentifier?: string;
+  boundOriginalName?: string;
   originalName: string;
   size: number;
   contentType: string;
@@ -37,6 +39,10 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+function truncateHash(hash: string, max = 16) {
+  return hash.length > max ? `${hash.slice(0, max)}…` : hash;
+}
+
 function formatSize(n: number) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -58,6 +64,10 @@ export default function App() {
   const [rootDragging, setRootDragging] = useState(false);
   const rootFileInput = useRef<HTMLInputElement>(null);
   const [namedFiles, setNamedFiles] = useState<RootFile[]>([]);
+  const [view, setView] = useState<"services" | "files" | "bind" | "root">("files");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [bindName, setBindName] = useState("");
+  const [bindTarget, setBindTarget] = useState("");
   const [namedName, setNamedName] = useState("");
   const namedFileInput = useRef<HTMLInputElement>(null);
 
@@ -239,6 +249,25 @@ export default function App() {
     }
   }
 
+  async function bind() {
+    if (!selected || !bindName.trim() || !bindTarget) return;
+    setError("");
+    setBusy(true);
+    try {
+      await api(`/api/services/${selected}/named-files/bind`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: bindName.trim(), identifier: bindTarget }),
+      });
+      setBindName("");
+      await loadNamedFiles(selected);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function removeRoot(file: RootFile) {
     if (!confirm(`${file.name} を削除しますか。配信URLも使えなくなります。`)) return;
     setError("");
@@ -250,9 +279,65 @@ export default function App() {
     }
   }
 
+  const nav = [
+    { id: "services", label: "サービス" },
+    { id: "files", label: "ファイル" },
+    { id: "bind", label: "名前指定・バインド" },
+    { id: "root", label: "ルートファイル" },
+  ] as const;
+
   return (
-    <main className="container">
-      <h1>cdn 管理画面</h1>
+    <div className="layout">
+      <header className="topbar">
+        <button
+          className="hamburger"
+          aria-label="メニュー"
+          aria-expanded={menuOpen}
+          onClick={() => setMenuOpen((v) => !v)}
+        >
+          <span />
+          <span />
+          <span />
+        </button>
+        <span className="topbar-title">cdn 管理画面</span>
+      </header>
+      <aside className={`sidebar${menuOpen ? " open" : ""}`}>
+        <h1 className="sidebar-title">cdn 管理画面</h1>
+        <nav>
+          {nav.map((item) => (
+            <button
+              key={item.id}
+              className="nav-item"
+              aria-current={view === item.id ? "page" : undefined}
+              onClick={() => {
+                setView(item.id);
+                setMenuOpen(false);
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-services">
+          <p className="sidebar-label">サービス</p>
+          {services.length === 0 && <span>まだ登録がありません。</span>}
+          {services.map((svc) => (
+            <button
+              key={svc.name}
+              className="nav-item"
+              aria-current={selected === svc.name ? "true" : undefined}
+              onClick={() => {
+                setSelected(svc.name);
+                setMenuOpen(false);
+              }}
+            >
+              {svc.name}（{svc.fileCount}件）
+            </button>
+          ))}
+        </div>
+      </aside>
+      {menuOpen && <div className="backdrop" onClick={() => setMenuOpen(false)} />}
+      <main className="container">
       <p className="lead">
         サービスの登録と、ファイルのアップロード・一覧・削除を行います。
         ファイルは内容ハッシュ（SHA-256全体）の識別子で cdn.tsunasora.com から配信されます。名前指定の固定ファイルも置けます。
@@ -280,6 +365,7 @@ export default function App() {
         </section>
       )}
 
+      {view === "services" && (
       <section className="panel" aria-labelledby="services-title">
         <h2 id="services-title">サービス</h2>
         <div className="row">
@@ -313,6 +399,9 @@ export default function App() {
         </div>
       </section>
 
+       )}
+      {view === "files" && (
+      <>
       <section className="panel" aria-labelledby="upload-title">
         <h2 id="upload-title">アップロード</h2>
         <div
@@ -388,6 +477,9 @@ export default function App() {
         )}
       </section>
 
+      </>
+      )}
+      {view === "bind" && (
       <section className="panel" aria-labelledby="named-title">
         <h2 id="named-title">名前指定ファイル{selected ? `（${selected}）` : ""}</h2>
         <p>
@@ -395,6 +487,33 @@ export default function App() {
           （cdn.tsunasora.com/{selected || "<サービス>"}/&lt;ファイル名&gt;）。
           同名でアップロードすると上書きされます。
         </p>
+        <h3>バインド</h3>
+        <p>アップロード済みファイルを指定名にバインドします。差し替えは再バインドで上書きされます。</p>
+        <div className="bind-form">
+          <input
+            className="input"
+            placeholder="指定名（例: logo.png）"
+            value={bindName}
+            onChange={(e) => setBindName(e.target.value)}
+          />
+          <select
+            className="input"
+            value={bindTarget}
+            onChange={(e) => setBindTarget(e.target.value)}
+            aria-label="対象ファイル"
+          >
+            <option value="">対象ファイルを選択</option>
+            {files.map((f) => (
+              <option key={f.identifier} value={f.identifier} title={`${f.originalName} (${f.identifier})`}>
+                {`${f.originalName} (${truncateHash(f.identifier)})`}
+              </option>
+            ))}
+          </select>
+          <button className="button" disabled={busy || !selected || !bindName.trim() || !bindTarget} onClick={() => void bind()}>
+            バインド
+          </button>
+        </div>
+        <h3>直接アップロード</h3>
         <div className="row">
           <input
             className="input"
@@ -424,6 +543,7 @@ export default function App() {
               <thead>
                 <tr>
                   <th>ファイル名</th>
+                  <th>バインド先</th>
                   <th>配信URL</th>
                   <th>サイズ</th>
                   <th>更新日時</th>
@@ -434,6 +554,11 @@ export default function App() {
                 {namedFiles.map((f) => (
                   <tr key={f.name}>
                     <td>{f.name}</td>
+                    <td title={f.boundIdentifier || undefined}>
+                      {f.boundIdentifier
+                        ? `${f.boundOriginalName || f.originalName} (${truncateHash(f.boundIdentifier)})`
+                        : "直接アップロード"}
+                    </td>
                     <td>
                       <a href={f.url} target="_blank" rel="noopener noreferrer">
                         {f.url}
@@ -459,6 +584,8 @@ export default function App() {
         )}
       </section>
 
+       )}
+      {view === "root" && (
       <section className="panel" aria-labelledby="root-title">
         <h2 id="root-title">ルートファイル</h2>
         <p>
@@ -543,7 +670,9 @@ export default function App() {
         )}
       </section>
 
+      )}
       <footer>© 2026 つなそらグループ</footer>
-    </main>
+      </main>
+    </div>
   );
 }

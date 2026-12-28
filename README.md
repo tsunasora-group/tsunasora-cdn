@@ -67,6 +67,7 @@ https://cdn.tsunasora.com/<ファイル名>
 - `GET /api/root/files` — ルートファイル一覧（管理者のみ）
 - `DELETE /api/root/files/{name}` — ルートファイルの削除（管理者のみ）
 - `POST /api/services/{service}/named-files` — 名前指定ファイルのアップロード／上書き
+- `POST /api/services/{service}/named-files/bind` — アップロード済みハッシュファイルへのバインド（`{"name":"logo.png","identifier":"<64桁>"}`、再バインドで差し替え）
 - `GET /api/services/{service}/named-files` — 名前指定ファイル一覧
 - `DELETE /api/services/{service}/named-files/{name}` — 名前指定ファイルの削除
 
