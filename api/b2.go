@@ -104,33 +104,37 @@ func (b *B2) doExtra(ctx context.Context, method, key string, query url.Values, 
 	payloadHashBytes := sha256.Sum256(body)
 	payloadHash := hex.EncodeToString(payloadHashBytes[:])
 
+	headers := map[string]string{
+		"host":                 host,
+		"x-amz-content-sha256": payloadHash,
+		"x-amz-date":           amzDate,
+	}
+	if contentType != "" {
+		headers["cache-control"] = cacheControl
+		headers["content-type"] = contentType
+	}
+	for k, v := range extra {
+		headers[strings.ToLower(k)] = v
+		req.Header.Set(k, v)
+	}
 	req.Header.Set("Host", host)
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
-	canonicalHeaders := "host:" + host + "\n" +
-		"x-amz-content-sha256:" + payloadHash + "\n" +
-		"x-amz-date:" + amzDate + "\n"
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 		req.Header.Set("Cache-Control", cacheControl)
-		canonicalHeaders = "cache-control:" + cacheControl + "\n" +
-			"content-type:" + contentType + "\n" + canonicalHeaders
-		signedHeaders = "cache-control;content-type;" + signedHeaders
 	}
-	if len(extra) > 0 {
-		keys := make([]string, 0, len(extra))
-		for k := range extra { keys = append(keys, k) }
-		sort.Strings(keys)
-		var eh, names strings.Builder
-		for _, k := range keys {
-			req.Header.Set(k, extra[k])
-			eh.WriteString(strings.ToLower(k) + ":" + extra[k] + "\n")
-			names.WriteString(strings.ToLower(k) + ";")
-		}
-		canonicalHeaders = eh.String() + canonicalHeaders
-		signedHeaders = names.String() + signedHeaders
+	names := make([]string, 0, len(headers))
+	for k := range headers {
+		names = append(names, k)
 	}
+	sort.Strings(names)
+	var ch strings.Builder
+	for _, k := range names {
+		ch.WriteString(k + ":" + headers[k] + "\n")
+	}
+	canonicalHeaders := ch.String()
+	signedHeaders := strings.Join(names, ";")
 	canonicalRequest := strings.Join([]string{
 		method, "/" + key, canonicalQuery(query), canonicalHeaders, signedHeaders, payloadHash,
 	}, "\n")
