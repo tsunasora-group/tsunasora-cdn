@@ -1,0 +1,206 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"strings"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func testServer(t *testing.T) (*Server, *httptest.Server) {
+	t.Helper()
+	store, _, err := openStore("sqlite://"+filepath.Join(t.TempDir(), "test.db"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	// B2 points at a local stub via endpoint override is not possible (https),
+	// so upload tests use a fake by swapping client transport.
+	b2 := &B2{keyID: "k", appKey: "s", bucket: "b", endpoint: "example.invalid", region: "us-west-004",
+		client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: http.NoBody, Header: make(http.Header)}, nil
+		})}}
+	srv := &Server{store: store, b2: b2, adminKey: "admin-test-key", cdnBase: "https://cdn.tsunasora.com"}
+	ts := httptest.NewServer(srv.routes())
+	t.Cleanup(ts.Close)
+	return srv, ts
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestServiceAndUploadFlow(t *testing.T) {
+	_, ts := testServer(t)
+
+	// unauthenticated create fails
+	resp, _ := http.Post(ts.URL+"/api/key/services", "application/json", bytes.NewReader([]byte(`{"name":"demo"}`)))
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth create: %d", resp.StatusCode)
+	}
+
+	// admin creates service
+	req, _ := http.NewRequest("POST", ts.URL+"/api/key/services", bytes.NewReader([]byte(`{"name":"demo"}`)))
+	req.Header.Set("Authorization", "Bearer admin-test-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create: %v %d", err, resp.StatusCode)
+	}
+	var created struct {
+		Name   string `json:"name"`
+		APIKey string `json:"apiKey"`
+	}
+	json.NewDecoder(resp.Body).Decode(&created)
+	if created.APIKey == "" {
+		t.Fatal("no api key")
+	}
+
+	// service key uploads a file
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "hello.txt")
+	fw.Write([]byte("hello cdn"))
+	mw.Close()
+	req, _ = http.NewRequest("POST", ts.URL+"/api/key/services/demo/files", &buf)
+	req.Header.Set("Authorization", "Bearer "+created.APIKey)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload: %v %d", err, resp.StatusCode)
+	}
+	var meta FileMeta
+	json.NewDecoder(resp.Body).Decode(&meta)
+	if len(meta.Identifier) != 16 || meta.URL != "https://cdn.tsunasora.com/demo/"+meta.Identifier+".txt" {
+		t.Fatalf("bad meta: %+v", meta)
+	}
+
+	// gated browser path lists files with forwarded user header
+	req, _ = http.NewRequest("GET", ts.URL+"/api/services/demo/files", nil)
+	req.Header.Set("X-Auth-Request-User", "user1")
+	resp, _ = http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("gated list: %d", resp.StatusCode)
+	}
+
+	// disallowed extension
+	req, _ = http.NewRequest("POST", ts.URL+"/api/key/services/demo/files?filename=evil.exe", bytes.NewReader([]byte("x")))
+	req.Header.Set("Authorization", "Bearer "+created.APIKey)
+	resp, _ = http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("ext check: %d", resp.StatusCode)
+	}
+
+	// delete
+	req, _ = http.NewRequest("DELETE", ts.URL+"/api/key/services/demo/files/"+meta.Identifier, nil)
+	req.Header.Set("Authorization", "Bearer "+created.APIKey)
+	resp, _ = http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete: %d", resp.StatusCode)
+	}
+}
+
+func TestBucketFiles(t *testing.T) {
+	store, _, err := openStore("sqlite://"+filepath.Join(t.TempDir(), "test.db"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	page1 := `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<IsTruncated>true</IsTruncated><NextContinuationToken>tok+en/=</NextContinuationToken>
+<Contents><Key>index.html</Key><Size>100</Size><LastModified>2026-12-27T00:00:00.000Z</LastModified></Contents>
+<Contents><Key>demo/0123456789abcdef.txt</Key><Size>9</Size><LastModified>2026-12-27T01:00:00.000Z</LastModified></Contents>
+</ListBucketResult>`
+	page2 := `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<IsTruncated>false</IsTruncated>
+<Contents><Key>_next/static/chunks/app.js</Key><Size>50</Size><LastModified>2026-12-27T02:00:00.000Z</LastModified></Contents>
+<Contents><Key>stray.bin</Key><Size>7</Size><LastModified>2026-12-27T03:00:00.000Z</LastModified></Contents>
+</ListBucketResult>`
+	var gotToken string
+	b2 := &B2{keyID: "k", appKey: "s", bucket: "b", endpoint: "example.invalid", region: "us-west-004",
+		client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := page1
+			if tok := r.URL.Query().Get("continuation-token"); tok != "" {
+				gotToken = tok
+				body = page2
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)),
+				Header: make(http.Header)}, nil
+		})}}
+	srv := &Server{store: store, b2: b2, adminKey: "admin-test-key", cdnBase: "https://cdn.tsunasora.com"}
+	if err := store.CreateService("demo", hashKey("demo-key"), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertFile("demo", &FileMeta{
+		Identifier: "0123456789abcdef", Ext: ".txt", Original: "hello.txt",
+		CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.routes())
+	defer ts.Close()
+
+	get := func(path, bearer string) (int, map[string]any) {
+		req, _ := http.NewRequest("GET", ts.URL+path, nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var data map[string]any
+		json.NewDecoder(resp.Body).Decode(&data)
+		return resp.StatusCode, data
+	}
+
+	if code, _ := get("/api/key/bucket/files", ""); code != http.StatusUnauthorized {
+		t.Fatalf("unauth bucket: %d", code)
+	}
+	if code, _ := get("/api/key/bucket/files", "demo-key"); code != http.StatusForbidden {
+		t.Fatalf("service key bucket: %d", code)
+	}
+	code, data := get("/api/key/bucket/files", "admin-test-key")
+	if code != http.StatusOK {
+		t.Fatalf("admin bucket: %d", code)
+	}
+	if gotToken != "tok+en/=" {
+		t.Fatalf("continuation token not passed through: %q", gotToken)
+	}
+	files, _ := data["files"].([]any)
+	if len(files) != 4 || data["count"] != float64(4) || data["totalSize"] != float64(166) {
+		t.Fatalf("bad bucket data: %v", data)
+	}
+	status := map[string]string{}
+	for _, f := range files {
+		m := f.(map[string]any)
+		status[m["name"].(string)] = m["status"].(string)
+		if m["url"] != "https://cdn.tsunasora.com/"+m["name"].(string) {
+			t.Fatalf("bad url: %v", m)
+		}
+	}
+	want := map[string]string{
+		"index.html": "reserved", "_next/static/chunks/app.js": "reserved",
+		"demo/0123456789abcdef.txt": "registered", "stray.bin": "unregistered",
+	}
+	for name, st := range want {
+		if status[name] != st {
+			t.Fatalf("%s: got %s want %s", name, status[name], st)
+		}
+	}
+
+	// gated browser path works with forwarded user header
+	req, _ := http.NewRequest("GET", ts.URL+"/api/bucket/files", nil)
+	req.Header.Set("X-Auth-Request-User", "user1")
+	resp, _ := http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("gated bucket: %d", resp.StatusCode)
+	}
+}

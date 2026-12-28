@@ -1,0 +1,480 @@
+// tsunasora cdn API: service registration and content-hash file upload to B2.
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+const maxUpload = 100 << 20 // 100MB
+
+var allowedExt = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif",
+	".svg": "image/svg+xml", ".ico": "image/x-icon",
+	".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+	".mjs": "text/javascript; charset=utf-8", ".json": "application/json",
+	".html": "text/html; charset=utf-8", ".txt": "text/plain; charset=utf-8",
+	".md": "text/markdown; charset=utf-8", ".xml": "application/xml",
+	".pdf": "application/pdf", ".woff": "font/woff", ".woff2": "font/woff2",
+	".ttf": "font/ttf", ".otf": "font/otf",
+	".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav",
+	".mp4": "video/mp4", ".webm": "video/webm",
+	".zip": "application/zip", ".gz": "application/gzip",
+	".wasm": "application/wasm",
+}
+
+var serviceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+type FileMeta struct {
+	Identifier  string    `json:"identifier"`
+	Ext         string    `json:"ext"`
+	Original    string    `json:"originalName"`
+	Size        int64     `json:"size"`
+	ContentType string    `json:"contentType"`
+	URL         string    `json:"url"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+type Server struct {
+	store     Store
+	b2        *B2
+	adminKey  string
+	cdnBase   string
+}
+
+func hashKey(key string) string {
+	h := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(h[:])
+}
+
+func newAPIKey() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "cdn_" + hex.EncodeToString(b), nil
+}
+
+// authKind: "admin" (admin key or gated browser), "service" (per-service key)
+func (s *Server) auth(r *http.Request, gated bool) (kind, service string) {
+	if gated {
+		// Path is only reachable through the forward-auth ingress,
+		// which overwrites these headers.
+		if r.Header.Get("X-Auth-Request-User") != "" || r.Header.Get("X-Auth-Request-Email") != "" {
+			return "admin", ""
+		}
+	}
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if tok == "" || tok == r.Header.Get("Authorization") {
+		return "", ""
+	}
+	if s.adminKey != "" && hmac.Equal([]byte(hashKey(tok)), []byte(hashKey(s.adminKey))) {
+		return "admin", ""
+	}
+	if name, ok, err := s.store.FindServiceByKeyHash(hashKey(tok)); err == nil && ok {
+		return "service", name
+	}
+	return "", ""
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request, gated bool) {
+	kind, _ := s.auth(r, gated)
+	if kind != "admin" {
+		writeErr(w, http.StatusUnauthorized, "管理者認証が必要です")
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "JSONが不正です")
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(body.Name))
+	if !serviceNameRe.MatchString(name) {
+		writeErr(w, http.StatusBadRequest, "サービス名は英小文字・数字・ハイフンで指定してください")
+		return
+	}
+	key, err := newAPIKey()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "キー生成に失敗しました")
+		return
+	}
+	err = s.store.CreateService(name, hashKey(key), time.Now().UTC())
+	if err == ErrExists {
+		writeErr(w, http.StatusConflict, "同名のサービスが既にあります")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"name": name, "apiKey": key})
+}
+
+func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request, gated bool) {
+	kind, svcName := s.auth(r, gated)
+	if kind == "" {
+		writeErr(w, http.StatusUnauthorized, "認証が必要です")
+		return
+	}
+	services, err := s.store.ListServices()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	out := []ServiceSummary{}
+	for _, svc := range services {
+		if kind == "service" && svc.Name != svcName {
+			continue
+		}
+		out = append(out, svc)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"services": out})
+}
+
+func (s *Server) handleReissueKey(w http.ResponseWriter, r *http.Request, gated bool, service string) {
+	kind, _ := s.auth(r, gated)
+	if kind != "admin" {
+		writeErr(w, http.StatusUnauthorized, "管理者認証が必要です")
+		return
+	}
+	key, err := newAPIKey()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "キー生成に失敗しました")
+		return
+	}
+	err = s.store.SetKeyHash(service, hashKey(key))
+	if err == ErrNotFound {
+		writeErr(w, http.StatusNotFound, "サービスが見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": service, "apiKey": key})
+}
+
+func (s *Server) authorizeService(w http.ResponseWriter, r *http.Request, gated bool, service string) bool {
+	kind, svcName := s.auth(r, gated)
+	if kind == "" {
+		writeErr(w, http.StatusUnauthorized, "認証が必要です")
+		return false
+	}
+	if kind == "service" && svcName != service {
+		writeErr(w, http.StatusForbidden, "このサービスへの権限がありません")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, gated bool, service string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+(1<<20))
+	var data []byte
+	var filename string
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			writeErr(w, http.StatusBadRequest, "アップロードの解析に失敗しました（上限100MB）")
+			return
+		}
+		f, hdr, err := r.FormFile("file")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "file フィールドが必要です")
+			return
+		}
+		defer f.Close()
+		filename = hdr.Filename
+		data, err = io.ReadAll(io.LimitReader(f, maxUpload+1))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "ファイルの読み取りに失敗しました")
+			return
+		}
+	} else {
+		filename = r.URL.Query().Get("filename")
+		var err error
+		data, err = io.ReadAll(io.LimitReader(r.Body, maxUpload+1))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "ファイルの読み取りに失敗しました")
+			return
+		}
+	}
+	if len(data) == 0 {
+		writeErr(w, http.StatusBadRequest, "ファイルが空です")
+		return
+	}
+	if len(data) > maxUpload {
+		writeErr(w, http.StatusRequestEntityTooLarge, "ファイルサイズ上限は100MBです")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(filename))
+	contentType, ok := allowedExt[ext]
+	if !ok {
+		writeErr(w, http.StatusUnsupportedMediaType, fmt.Sprintf("拡張子 %s は許可されていません", ext))
+		return
+	}
+	sum := sha256.Sum256(data)
+	identifier := hex.EncodeToString(sum[:])[:16]
+	key := service + "/" + identifier + ext
+	url := s.cdnBase + "/" + key
+
+	exists, err := s.store.ServiceExists(service)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if !exists {
+		writeErr(w, http.StatusNotFound, "サービスが見つかりません")
+		return
+	}
+	if meta, dup, err := s.store.GetFile(service, identifier); err == nil && dup && meta.Ext == ext {
+		// Same content: skip the B2 write, but keep the latest original name.
+		meta.Original = filepath.Base(filename)
+		if err := s.store.UpdateOriginalName(service, identifier, meta.Original); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+			return
+		}
+		writeJSON(w, http.StatusOK, meta)
+		return
+	}
+
+	if err := s.b2.Put(r.Context(), key, data, contentType); err != nil {
+		log.Printf("b2 put %s: %v", key, err)
+		writeErr(w, http.StatusBadGateway, "ストレージへの保存に失敗しました")
+		return
+	}
+	meta := &FileMeta{
+		Identifier: identifier, Ext: ext, Original: filepath.Base(filename),
+		Size: int64(len(data)), ContentType: contentType, URL: url,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := s.store.InsertFile(service, meta); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusCreated, meta)
+}
+
+func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request, gated bool, service string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	exists, err := s.store.ServiceExists(service)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if !exists {
+		writeErr(w, http.StatusNotFound, "サービスが見つかりません")
+		return
+	}
+	files, err := s.store.ListFiles(service)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, gated bool, service, identifier string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	exists, err := s.store.ServiceExists(service)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if !exists {
+		writeErr(w, http.StatusNotFound, "サービスが見つかりません")
+		return
+	}
+	meta, ok, err := s.store.GetFile(service, identifier)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, "ファイルが見つかりません")
+		return
+	}
+	key := service + "/" + identifier + meta.Ext
+
+	if err := s.b2.Delete(r.Context(), key); err != nil {
+		log.Printf("b2 delete %s: %v", key, err)
+		writeErr(w, http.StatusBadGateway, "ストレージからの削除に失敗しました")
+		return
+	}
+	if err := s.store.DeleteFile(service, identifier); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+// Reserved bucket keys belong to the cdn.tsunasora.com service page itself.
+func isReservedKey(name string) bool {
+	switch name {
+	case "index.html", "404.html", "index.txt", "logo.png", "favicon.ico":
+		return true
+	}
+	return strings.HasPrefix(name, "_next/")
+}
+
+func (s *Server) handleBucketFiles(w http.ResponseWriter, r *http.Request, gated bool) {
+	kind, _ := s.auth(r, gated)
+	if kind == "" {
+		writeErr(w, http.StatusUnauthorized, "認証が必要です")
+		return
+	}
+	if kind != "admin" {
+		writeErr(w, http.StatusForbidden, "バケット全体の一覧は管理者のみ確認できます")
+		return
+	}
+	objects, err := s.b2.List(r.Context())
+	if err != nil {
+		log.Printf("b2 list: %v", err)
+		writeErr(w, http.StatusBadGateway, "バケット一覧の取得に失敗しました")
+		return
+	}
+	registered, err := s.store.RegisteredFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+
+	type bucketOut struct {
+		Name         string    `json:"name"`
+		Size         int64     `json:"size"`
+		LastModified time.Time `json:"lastModified"`
+		URL          string    `json:"url"`
+		Status       string    `json:"status"` // registered | reserved | unregistered
+		Service      string    `json:"service,omitempty"`
+		Original     string    `json:"originalName,omitempty"`
+	}
+	out := make([]bucketOut, 0, len(objects))
+	var total int64
+	for _, o := range objects {
+		item := bucketOut{
+			Name: o.Name, Size: o.Size, LastModified: o.LastModified,
+			URL: s.cdnBase + "/" + o.Name, Status: "unregistered",
+		}
+		if r, ok := registered[o.Name]; ok {
+			item.Status = "registered"
+			item.Service = r.Service
+			item.Original = r.Original
+		} else if isReservedKey(o.Name) {
+			item.Status = "reserved"
+		}
+		total += o.Size
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	writeJSON(w, http.StatusOK, map[string]any{
+		"files": out, "count": len(out), "totalSize": total,
+	})
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	// gated=true: only reachable via forward-auth ingress.
+	// gated=false (/api/key/...): Bearer API key only, no gate.
+	for _, p := range []struct {
+		prefix string
+		gated  bool
+	}{{"/api", true}, {"/api/key", false}} {
+		prefix, gated := p.prefix, p.gated
+		mux.HandleFunc("POST "+prefix+"/services", func(w http.ResponseWriter, r *http.Request) {
+			s.handleCreateService(w, r, gated)
+		})
+		mux.HandleFunc("GET "+prefix+"/services", func(w http.ResponseWriter, r *http.Request) {
+			s.handleListServices(w, r, gated)
+		})
+		mux.HandleFunc("GET "+prefix+"/bucket/files", func(w http.ResponseWriter, r *http.Request) {
+			s.handleBucketFiles(w, r, gated)
+		})
+		mux.HandleFunc("POST "+prefix+"/services/{service}/key", func(w http.ResponseWriter, r *http.Request) {
+			s.handleReissueKey(w, r, gated, r.PathValue("service"))
+		})
+		mux.HandleFunc("POST "+prefix+"/services/{service}/files", func(w http.ResponseWriter, r *http.Request) {
+			s.handleUpload(w, r, gated, r.PathValue("service"))
+		})
+		mux.HandleFunc("GET "+prefix+"/services/{service}/files", func(w http.ResponseWriter, r *http.Request) {
+			s.handleListFiles(w, r, gated, r.PathValue("service"))
+		})
+		mux.HandleFunc("DELETE "+prefix+"/services/{service}/files/{identifier}", func(w http.ResponseWriter, r *http.Request) {
+			s.handleDeleteFile(w, r, gated, r.PathValue("service"), r.PathValue("identifier"))
+		})
+	}
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	return mux
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	_ = mime.TypeByExtension // keep mime import if unused elsewhere
+	dataDir := envOr("DATA_DIR", "/data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		log.Fatal(err)
+	}
+	store, dialect, err := openStore(os.Getenv("DATABASE_URL"), dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer store.Close()
+	log.Printf("metadata store: %s", dialect)
+	b2, err := NewB2(
+		os.Getenv("B2_KEY_ID"), os.Getenv("B2_APPLICATION_KEY"),
+		envOr("B2_BUCKET", ""),
+		envOr("B2_ENDPOINT", ""),
+		envOr("B2_REGION", ""),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := &Server{
+		store: store, b2: b2,
+		adminKey: os.Getenv("ADMIN_API_KEY"),
+		cdnBase:  strings.TrimRight(envOr("CDN_BASE_URL", "https://cdn.tsunasora.com"), "/"),
+	}
+	addr := ":" + envOr("PORT", "8080")
+	log.Printf("tsunasora cdn api listening on %s", addr)
+	log.Fatal(http.ListenAndServe(addr, srv.routes()))
+}

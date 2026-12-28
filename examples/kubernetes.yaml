@@ -1,0 +1,102 @@
+# サンプルマニフェスト（値はすべて例です。各自の環境に置き換えてください）
+# 前提: Secret "cdn-secrets" に以下のキーを作成しておくこと
+#   b2-key-id / b2-application-key / b2-bucket / admin-api-key
+# 管理画面と /api/... は認証ゲート（forward-auth）の後ろに置き、
+# /api/key/... だけをAPIキー認証で直接公開する構成を想定しています。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-cdn
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cdn-api-data
+  namespace: example-cdn
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cdn-api
+  namespace: example-cdn
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: cdn-api }
+  template:
+    metadata:
+      labels: { app: cdn-api }
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/tsunasora-group/tsunasora-cdn-api:latest
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: PORT, value: "8080" }
+            - { name: DATA_DIR, value: /data }
+            - { name: CDN_BASE_URL, value: "https://cdn.example.com" }
+            # 任意: mysql:// や postgres:// のURLを設定するとメタデータをそちらに保存
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: cdn-secrets, key: database-url, optional: true }
+            - name: B2_KEY_ID
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: b2-key-id } }
+            - name: B2_APPLICATION_KEY
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: b2-application-key } }
+            - name: B2_BUCKET
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: b2-bucket } }
+            - { name: B2_ENDPOINT, value: s3.us-west-004.backblazeb2.com }
+            - { name: B2_REGION, value: us-west-004 }
+            - name: ADMIN_API_KEY
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: admin-api-key } }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            periodSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: cdn-api-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cdn-api
+  namespace: example-cdn
+spec:
+  selector: { app: cdn-api }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cdn-manage
+  namespace: example-cdn
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: cdn-manage }
+  template:
+    metadata:
+      labels: { app: cdn-manage }
+    spec:
+      containers:
+        - name: ui
+          image: ghcr.io/tsunasora-group/tsunasora-cdn-ui:latest
+          ports: [{ containerPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cdn-manage
+  namespace: example-cdn
+spec:
+  selector: { app: cdn-manage }
+  ports: [{ port: 8080, targetPort: 8080 }]

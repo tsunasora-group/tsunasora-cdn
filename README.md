@@ -1,0 +1,73 @@
+# tsunasora cdn
+
+つなそらグループのサービスを支える、静的ファイル配信基盤です。
+配信は **Cloudflare** のCDNと **Backblaze B2** のオブジェクトストレージを
+組み合わせたもので、自前のCDN網を運用しているわけではありません。
+このリポジトリは、その紹介ページ（`index.html`）、仕様の記録、
+アップロードAPI（`api/`）と管理画面（`manage/`、Vite + React SPA）です。
+
+- 紹介ページ: https://cdn.tsunasora.com/
+- グループ内向けの基盤です。一般向けの提供は行っていません
+
+## URL形式
+
+```
+https://cdn.tsunasora.com/<サービス>/<識別子>.<拡張子>
+```
+
+- `<サービス>`: アップロード元のサービス名
+- `<識別子>`: ファイル内容のハッシュ（SHA-256の先頭16文字）
+- `<拡張子>`: 元ファイルの拡張子
+
+内容で識別子が決まるため、同じ内容のファイルは同じURLになります。
+同じサービス内では重複アップロードしても保存は1つにまとまります（重複排除）。
+内容が変われば識別子も変わるので、URLは不変として扱えます
+（`Cache-Control: public, max-age=31536000, immutable`）。
+
+## 仕組み
+
+1. ファイルは Backblaze B2 のバケットに `<サービス>/<識別子>.<拡張子>` で保存されます
+2. `cdn.tsunasora.com` は Cloudflare 経由でそのバケットを配信します
+   （Transform Ruleでバケットのパスへ書き換え、Cache Ruleでキャッシュ）
+3. Cloudflare と Backblaze の Bandwidth Alliance により、
+   B2からCloudflareへの転送量課金は発生しません
+
+Backblaze公式にも同じ構成の手順が公開されています:
+[Deliver Public Backblaze B2 Content Through Cloudflare CDN](https://www.backblaze.com/docs/cloud-storage-deliver-public-backblaze-b2-content-through-cloudflare-cdn)
+
+## 予約パス
+
+ルート直下は紹介ページ用に予約されています。
+
+- `/`（`index.html`）: この紹介ページ
+
+サービス名に使えるのは英小文字・数字・ハイフンのみで、
+予約パスと衝突する名前は登録できません。
+
+## API
+
+`api/` に、サービス登録とアップロードを受け付けるGo製APIがあります。
+アップロード時に内容ハッシュで識別子を付け、B2へ保存してURLを返します。
+
+- `POST /api/services` — サービス登録、APIキー発行（管理者のみ）
+- `POST /api/services/{service}/files` — アップロード（100MBまで、静的ファイルの拡張子のみ）
+- `GET /api/services/{service}/files` — ファイル一覧
+- `DELETE /api/services/{service}/files/{identifier}` — 削除
+- `GET /api/bucket/files` — バケット全ファイル一覧（管理者のみ）
+
+認証は、管理画面の認証ゲート経由か、サービスごと／管理者のAPIキー
+（`Authorization: Bearer`）です。メタデータはSQLite／MySQL／PostgreSQLに
+保存できます（`DATABASE_URL` で切り替え）。詳細は `api/README.md` を参照してください。
+
+## 管理画面とデプロイ
+
+`manage/` はサービス登録・キー発行・アップロード・ファイル一覧を行う
+管理画面です。コンテナイメージはCIで
+`ghcr.io/tsunasora-group/tsunasora-cdn-api` と
+`ghcr.io/tsunasora-group/tsunasora-cdn-ui` に公開されます。
+Kubernetesへのデプロイ例は `examples/kubernetes.yaml` を参照してください
+（値はサンプルです。実際のホスト名やSecretは各自で置き換えてください）。
+
+## ライセンス
+
+MIT License（`LICENSE` を参照）。
