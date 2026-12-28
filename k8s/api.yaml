@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cdn-api-data
+  namespace: example-cdn
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cdn-api
+  namespace: example-cdn
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: cdn-api }
+  template:
+    metadata:
+      labels: { app: cdn-api }
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/tsunasora-group/tsunasora-cdn-api:94763ed31a465e984180badfed836269b8fc1389
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: PORT, value: "8080" }
+            - { name: DATA_DIR, value: /data }
+            - { name: CDN_BASE_URL, value: "https://cdn.example.com" }
+            - { name: B2_ENDPOINT, value: s3.us-west-004.backblazeb2.com }
+            - { name: B2_REGION, value: us-west-004 }
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: cdn-secrets, key: database-url, optional: true }
+            - name: B2_KEY_ID
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: b2-key-id } }
+            - name: B2_APPLICATION_KEY
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: b2-application-key } }
+            - name: B2_BUCKET
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: b2-bucket } }
+            - name: ADMIN_API_KEY
+              valueFrom: { secretKeyRef: { name: cdn-secrets, key: admin-api-key } }
+            # 任意: Cloudflareキャッシュパージ用
+            - name: CF_API_TOKEN
+              valueFrom:
+                secretKeyRef: { name: cdn-secrets, key: cf-api-token, optional: true }
+            - name: CF_ZONE_ID
+              valueFrom:
+                secretKeyRef: { name: cdn-secrets, key: cf-zone-id, optional: true }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: cdn-api-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cdn-api
+  namespace: example-cdn
+spec:
+  selector: { app: cdn-api }
+  ports: [{ port: 8080, targetPort: 8080 }]

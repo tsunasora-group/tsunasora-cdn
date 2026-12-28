@@ -6,6 +6,9 @@ on:
 permissions:
   contents: read
   packages: write
+concurrency:
+  group: images-main
+  cancel-in-progress: false
 jobs:
   ui:
     runs-on: ${{ vars.RUNNER_LABEL_X64 || 'ubuntu-latest' }}
@@ -57,3 +60,45 @@ jobs:
           tags: |
             ghcr.io/tsunasora-group/tsunasora-cdn-api:latest
             ghcr.io/tsunasora-group/tsunasora-cdn-api:${{ github.sha }}
+  pin:
+    needs: [ui, api]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.RUNNER_LABEL_X64 || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Pin image tags to commit SHA
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            head="$(git rev-parse origin/main)"
+            if [ "$head" != "$SHA" ]; then
+              parent="$(git rev-parse origin/main^ 2>/dev/null || true)"
+              msg="$(git log -1 --format=%s origin/main)"
+              if [ "$parent" = "$SHA" ]; then
+                case "$msg" in *"Pin cdn images to $SHA"*) echo "already pinned"; exit 0;; esac
+              fi
+              echo "main advanced beyond $SHA ($head); newer build will pin"
+              exit 0
+            fi
+            git checkout -B main origin/main
+            sed -i -E "s#(ghcr\.io/tsunasora-group/tsunasora-cdn-api:)[A-Za-z0-9._-]+#\1$SHA#" k8s/api.yaml
+            sed -i -E "s#(ghcr\.io/tsunasora-group/tsunasora-cdn-ui:)[A-Za-z0-9._-]+#\1$SHA#" k8s/manage.yaml
+            if git diff --quiet; then echo "already pinned"; exit 0; fi
+            git add k8s/api.yaml k8s/manage.yaml
+            git commit -m "Pin cdn images to $SHA [skip ci]"
+            if git push origin main; then exit 0; fi
+            echo "push conflict, retry $attempt"
+            sleep 5
+          done
+          echo "pin failed after retries" >&2
+          exit 1

@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cdn-manage
+  namespace: example-cdn
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: cdn-manage }
+  template:
+    metadata:
+      labels: { app: cdn-manage }
+    spec:
+      containers:
+        - name: ui
+          image: ghcr.io/tsunasora-group/tsunasora-cdn-ui:94763ed31a465e984180badfed836269b8fc1389
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /, port: 8080 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits: { memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cdn-manage
+  namespace: example-cdn
+spec:
+  selector: { app: cdn-manage }
+  ports: [{ port: 8080, targetPort: 8080 }]

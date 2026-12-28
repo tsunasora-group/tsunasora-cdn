@@ -86,8 +86,11 @@ https://cdn.tsunasora.com/<ファイル名>
 管理画面です。コンテナイメージはCIで
 `ghcr.io/tsunasora-group/tsunasora-cdn-api` と
 `ghcr.io/tsunasora-group/tsunasora-cdn-ui` に公開されます。
-Kubernetesへのデプロイ例は `examples/kubernetes.yaml` を参照してください
-（値はサンプルです。実際のホスト名やSecretは各自で置き換えてください）。
+Kubernetesへの最小デプロイメントは `k8s/` にあります
+（namespace・api・管理画面・汎用Ingress例・Secret雛形）。
+イメージタグはCIがコミットSHAに自動でpinします。
+実際のホスト名、認証ゲート、Secretの実値は各自の環境で置き換えてください。
+単一ファイルのサンプルは `examples/kubernetes.yaml` も参照してください。
 
 ## ライセンス
 

@@ -1,0 +1,26 @@
+# 汎用Ingress例（ホスト名は各自のものに置き換えてください）
+# 注意: 管理画面と /api/... は認証ゲート（forward-auth等）の後ろに置くこと。
+# /api/key/... はAPIキー認証で直接公開する想定です。
+# 認証ゲートの構成は環境依存のため、ここには含めていません。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cdn-manage
+  namespace: example-cdn
+spec:
+  rules:
+    - host: cdn-manage.example.com
+      http:
+        paths:
+          - path: /api/key
+            pathType: Prefix
+            backend:
+              service: { name: cdn-api, port: { number: 8080 } }
+          - path: /api
+            pathType: Prefix
+            backend:
+              service: { name: cdn-api, port: { number: 8080 } }
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: cdn-manage, port: { number: 8080 } }
