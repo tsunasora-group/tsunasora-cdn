@@ -50,11 +50,23 @@ type FileMeta struct {
 	CreatedAt   time.Time `json:"createdAt"`
 }
 
+// RootFileMeta is a file stored at the bucket root with an explicit
+// filename, shared by all services (e.g. logo.png, favicon.ico).
+type RootFileMeta struct {
+	Name        string    `json:"name"`
+	Original    string    `json:"originalName"`
+	Size        int64     `json:"size"`
+	ContentType string    `json:"contentType"`
+	URL         string    `json:"url"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
 type Server struct {
-	store     Store
-	b2        *B2
-	adminKey  string
-	cdnBase   string
+	store    Store
+	b2       *B2
+	adminKey string
+	cdnBase  string
 }
 
 func hashKey(key string) string {
@@ -194,46 +206,57 @@ func (s *Server) authorizeService(w http.ResponseWriter, r *http.Request, gated 
 	return true
 }
 
-func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, gated bool, service string) {
-	if !s.authorizeService(w, r, gated, service) {
-		return
-	}
+// readUpload parses a multipart or raw-body upload. It returns the data,
+// the uploaded filename, and an optional explicit name (multipart field
+// "name" or ?name= query) used by root-file uploads.
+func readUpload(w http.ResponseWriter, r *http.Request) (data []byte, filename, explicitName string, ok bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+(1<<20))
-	var data []byte
-	var filename string
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(32 << 20); err != nil {
 			writeErr(w, http.StatusBadRequest, "アップロードの解析に失敗しました（上限100MB）")
-			return
+			return nil, "", "", false
 		}
 		f, hdr, err := r.FormFile("file")
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "file フィールドが必要です")
-			return
+			return nil, "", "", false
 		}
 		defer f.Close()
 		filename = hdr.Filename
+		explicitName = r.FormValue("name")
 		data, err = io.ReadAll(io.LimitReader(f, maxUpload+1))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "ファイルの読み取りに失敗しました")
-			return
+			return nil, "", "", false
 		}
 	} else {
 		filename = r.URL.Query().Get("filename")
+		explicitName = r.URL.Query().Get("name")
 		var err error
 		data, err = io.ReadAll(io.LimitReader(r.Body, maxUpload+1))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "ファイルの読み取りに失敗しました")
-			return
+			return nil, "", "", false
 		}
 	}
 	if len(data) == 0 {
 		writeErr(w, http.StatusBadRequest, "ファイルが空です")
-		return
+		return nil, "", "", false
 	}
 	if len(data) > maxUpload {
 		writeErr(w, http.StatusRequestEntityTooLarge, "ファイルサイズ上限は100MBです")
+		return nil, "", "", false
+	}
+	return data, filename, explicitName, true
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, gated bool, service string) {
+	if !s.authorizeService(w, r, gated, service) {
+		return
+	}
+	data, filename, _, ok := readUpload(w, r)
+	if !ok {
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(filename))
@@ -341,6 +364,120 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, gated 
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+// Root files live at the bucket root with an explicit filename and are
+// shared by all services (logo.png, favicon.ico, ...). Admin/gated only;
+// per-service keys are rejected.
+var rootNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func validRootName(name string) (string, bool) {
+	if name == "" || len(name) > 128 || strings.Contains(name, "..") ||
+		strings.ContainsAny(name, "/\\") || !rootNameRe.MatchString(name) {
+		return "", false
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	contentType, ok := allowedExt[ext]
+	return contentType, ok
+}
+
+func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request, gated bool) bool {
+	kind, _ := s.auth(r, gated)
+	if kind == "" {
+		writeErr(w, http.StatusUnauthorized, "認証が必要です")
+		return false
+	}
+	if kind != "admin" {
+		writeErr(w, http.StatusForbidden, "ルートファイルの操作は管理者のみ行えます")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleUploadRootFile(w http.ResponseWriter, r *http.Request, gated bool) {
+	if !s.authorizeAdmin(w, r, gated) {
+		return
+	}
+	data, filename, explicitName, ok := readUpload(w, r)
+	if !ok {
+		return
+	}
+	name := explicitName
+	if name == "" {
+		name = filepath.Base(filename)
+	}
+	contentType, valid := validRootName(name)
+	if !valid {
+		writeErr(w, http.StatusBadRequest, "ファイル名が不正か、拡張子が許可されていません")
+		return
+	}
+	existing, existed, err := s.store.GetRootFile(name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	if err := s.b2.PutMutable(r.Context(), name, data, contentType); err != nil {
+		log.Printf("b2 put root %s: %v", name, err)
+		writeErr(w, http.StatusBadGateway, "ストレージへの保存に失敗しました")
+		return
+	}
+	now := time.Now().UTC()
+	meta := &RootFileMeta{
+		Name: name, Original: filepath.Base(filename), Size: int64(len(data)),
+		ContentType: contentType, URL: s.cdnBase + "/" + name,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if existed {
+		meta.CreatedAt = existing.CreatedAt
+	}
+	if err := s.store.UpsertRootFile(meta); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	code := http.StatusCreated
+	if existed {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, meta)
+}
+
+func (s *Server) handleListRootFiles(w http.ResponseWriter, r *http.Request, gated bool) {
+	if !s.authorizeAdmin(w, r, gated) {
+		return
+	}
+	files, err := s.store.ListRootFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleDeleteRootFile(w http.ResponseWriter, r *http.Request, gated bool, name string) {
+	if !s.authorizeAdmin(w, r, gated) {
+		return
+	}
+	if _, valid := validRootName(name); !valid {
+		writeErr(w, http.StatusBadRequest, "ファイル名が不正です")
+		return
+	}
+	if _, ok, err := s.store.GetRootFile(name); err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	} else if !ok {
+		writeErr(w, http.StatusNotFound, "ファイルが見つかりません")
+		return
+	}
+	if err := s.b2.Delete(r.Context(), name); err != nil {
+		log.Printf("b2 delete root %s: %v", name, err)
+		writeErr(w, http.StatusBadGateway, "ストレージからの削除に失敗しました")
+		return
+	}
+	if err := s.store.DeleteRootFile(name); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存に失敗しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
 // Reserved bucket keys belong to the cdn.tsunasora.com service page itself.
 func isReservedKey(name string) bool {
 	switch name {
@@ -371,13 +508,22 @@ func (s *Server) handleBucketFiles(w http.ResponseWriter, r *http.Request, gated
 		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
 		return
 	}
+	rootFiles, err := s.store.ListRootFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "取得に失敗しました")
+		return
+	}
+	rootByName := map[string]*RootFileMeta{}
+	for _, rf := range rootFiles {
+		rootByName[rf.Name] = rf
+	}
 
 	type bucketOut struct {
 		Name         string    `json:"name"`
 		Size         int64     `json:"size"`
 		LastModified time.Time `json:"lastModified"`
 		URL          string    `json:"url"`
-		Status       string    `json:"status"` // registered | reserved | unregistered
+		Status       string    `json:"status"` // registered | root | reserved | unregistered
 		Service      string    `json:"service,omitempty"`
 		Original     string    `json:"originalName,omitempty"`
 	}
@@ -388,7 +534,10 @@ func (s *Server) handleBucketFiles(w http.ResponseWriter, r *http.Request, gated
 			Name: o.Name, Size: o.Size, LastModified: o.LastModified,
 			URL: s.cdnBase + "/" + o.Name, Status: "unregistered",
 		}
-		if r, ok := registered[o.Name]; ok {
+		if rf, ok := rootByName[o.Name]; ok {
+			item.Status = "root"
+			item.Original = rf.Original
+		} else if r, ok := registered[o.Name]; ok {
 			item.Status = "registered"
 			item.Service = r.Service
 			item.Original = r.Original
@@ -421,6 +570,15 @@ func (s *Server) routes() http.Handler {
 		})
 		mux.HandleFunc("GET "+prefix+"/bucket/files", func(w http.ResponseWriter, r *http.Request) {
 			s.handleBucketFiles(w, r, gated)
+		})
+		mux.HandleFunc("POST "+prefix+"/root/files", func(w http.ResponseWriter, r *http.Request) {
+			s.handleUploadRootFile(w, r, gated)
+		})
+		mux.HandleFunc("GET "+prefix+"/root/files", func(w http.ResponseWriter, r *http.Request) {
+			s.handleListRootFiles(w, r, gated)
+		})
+		mux.HandleFunc("DELETE "+prefix+"/root/files/{name}", func(w http.ResponseWriter, r *http.Request) {
+			s.handleDeleteRootFile(w, r, gated, r.PathValue("name"))
 		})
 		mux.HandleFunc("POST "+prefix+"/services/{service}/key", func(w http.ResponseWriter, r *http.Request) {
 			s.handleReissueKey(w, r, gated, r.PathValue("service"))

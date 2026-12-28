@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"strings"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -202,5 +202,85 @@ func TestBucketFiles(t *testing.T) {
 	resp, _ := http.DefaultClient.Do(req)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("gated bucket: %d", resp.StatusCode)
+	}
+}
+
+func TestRootFiles(t *testing.T) {
+	srv, ts := testServer(t)
+	if err := srv.store.CreateService("demo", hashKey("demo-key"), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, path, bearer string, body io.Reader, ct string) (int, map[string]any) {
+		req, _ := http.NewRequest(method, ts.URL+path, body)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var data map[string]any
+		json.NewDecoder(resp.Body).Decode(&data)
+		return resp.StatusCode, data
+	}
+
+	// unauthenticated and per-service keys are rejected
+	if code, _ := do("GET", "/api/key/root/files", "", nil, ""); code != http.StatusUnauthorized {
+		t.Fatalf("unauth root list: %d", code)
+	}
+	if code, _ := do("POST", "/api/key/root/files?filename=logo.png", "demo-key",
+		strings.NewReader("x"), "image/png"); code != http.StatusForbidden {
+		t.Fatalf("service key root upload: %d", code)
+	}
+	if code, _ := do("DELETE", "/api/key/root/files/logo.png", "demo-key", nil, ""); code != http.StatusForbidden {
+		t.Fatalf("service key root delete: %d", code)
+	}
+
+	// admin uploads with explicit name, then overwrites
+	code, data := do("POST", "/api/key/root/files?filename=upload.bin&name=logo.png",
+		"admin-test-key", strings.NewReader("png-bytes"), "image/png")
+	if code != http.StatusCreated || data["name"] != "logo.png" ||
+		data["url"] != "https://cdn.tsunasora.com/logo.png" {
+		t.Fatalf("root upload: %d %v", code, data)
+	}
+	code, _ = do("POST", "/api/key/root/files?filename=logo.png",
+		"admin-test-key", strings.NewReader("new-bytes"), "image/png")
+	if code != http.StatusOK {
+		t.Fatalf("root overwrite: %d", code)
+	}
+
+	// validation: traversal, disallowed extension, slash
+	for _, name := range []string{"../evil.txt", "evil.exe", "a/b.txt", ".hidden.txt"} {
+		code, _ = do("POST", "/api/key/root/files?filename=x&name="+name,
+			"admin-test-key", strings.NewReader("x"), "text/plain")
+		if code != http.StatusBadRequest {
+			t.Fatalf("invalid root name %q: %d", name, code)
+		}
+	}
+
+	// list shows the file; gated path works
+	code, data = do("GET", "/api/key/root/files", "admin-test-key", nil, "")
+	files, _ := data["files"].([]any)
+	if code != http.StatusOK || len(files) != 1 {
+		t.Fatalf("root list: %d %v", code, data)
+	}
+	req, _ := http.NewRequest("GET", ts.URL+"/api/root/files", nil)
+	req.Header.Set("X-Auth-Request-User", "user1")
+	resp, _ := http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("gated root list: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// delete, then 404 on second delete
+	if code, _ := do("DELETE", "/api/key/root/files/logo.png", "admin-test-key", nil, ""); code != http.StatusOK {
+		t.Fatalf("root delete: %d", code)
+	}
+	if code, _ := do("DELETE", "/api/key/root/files/logo.png", "admin-test-key", nil, ""); code != http.StatusNotFound {
+		t.Fatalf("root delete again: %d", code)
 	}
 }

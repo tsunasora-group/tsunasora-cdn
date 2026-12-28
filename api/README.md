@@ -12,7 +12,7 @@
 | `mysql://user:pass@host:3306/dbname` | MySQL |
 | `postgres://user:pass@host:5432/dbname` | PostgreSQL |
 
-テーブル（`services`、`files`）は起動時に自動作成される。
+テーブル（`services`、`files`、`root_files`）は起動時に自動作成される。
 `DATABASE_URL` 未設定で旧 `store.json` があれば一度だけ取り込み、
 `store.json.imported` にリネームする。
 
@@ -33,7 +33,12 @@
 | POST | `/api/services/{service}/files` | アップロード（multipart `file`、または生ボディ＋`?filename=`）。100MBまで、静的ファイルの拡張子のみ |
 | GET | `/api/services/{service}/files` | ファイル一覧 |
 | DELETE | `/api/services/{service}/files/{identifier}` | 削除 |
-| GET | `/api/bucket/files` | バケット全ファイル一覧（管理者のみ）。名前・サイズ・更新日時・URL・状態（登録済み／予約／未登録） |
+| GET | `/api/bucket/files` | バケット全ファイル一覧（管理者のみ）。名前・サイズ・更新日時・URL・状態（登録済み／ルート／予約／未登録） |
+| POST | `/api/root/files` | ルートファイルのアップロード／上書き（管理者のみ）。multipart `file`＋任意で `name` フィールド、または生ボディ＋`?filename=`（`?name=` で明示名）。`cdn.tsunasora.com/<ファイル名>` で配信、`Cache-Control: public, max-age=3600` |
+| GET | `/api/root/files` | ルートファイル一覧（管理者のみ） |
+| DELETE | `/api/root/files/{name}` | ルートファイルの削除（管理者のみ） |
 | GET | `/healthz` | ヘルスチェック |
 
 プログラムからは `/api/key/...` を使う。同じ内容の再アップロードは同じURLを返す。
+ルートファイルは全サービス共通の素材（logo.png等）向けで、サービスごとの
+APIキーでは操作できない（管理者キーまたは認証ゲート経由のみ）。

@@ -19,7 +19,7 @@ import (
 // B2 is a minimal S3-compatible client for Backblaze B2 (SigV4, stdlib only).
 type B2 struct {
 	keyID, appKey, bucket, endpoint, region string
-	client                                 *http.Client
+	client                                  *http.Client
 }
 
 func NewB2(keyID, appKey, bucket, endpoint, region string) (*B2, error) {
@@ -68,11 +68,19 @@ func canonicalQuery(q url.Values) string {
 }
 
 func (b *B2) do(ctx context.Context, method, key string, body []byte, contentType string) error {
-	_, err := b.doQuery(ctx, method, key, nil, body, contentType)
+	return b.doCache(ctx, method, key, body, contentType, "public, max-age=31536000, immutable")
+}
+
+func (b *B2) doCache(ctx context.Context, method, key string, body []byte, contentType, cacheControl string) error {
+	_, err := b.doQueryCache(ctx, method, key, nil, body, contentType, cacheControl)
 	return err
 }
 
 func (b *B2) doQuery(ctx context.Context, method, key string, query url.Values, body []byte, contentType string) ([]byte, error) {
+	return b.doQueryCache(ctx, method, key, query, body, contentType, "public, max-age=31536000, immutable")
+}
+
+func (b *B2) doQueryCache(ctx context.Context, method, key string, query url.Values, body []byte, contentType, cacheControl string) ([]byte, error) {
 	host := b.bucket + "." + b.endpoint
 	reqURL := "https://" + host + "/" + key
 	if len(query) > 0 {
@@ -101,8 +109,8 @@ func (b *B2) doQuery(ctx context.Context, method, key string, query url.Values, 
 		"x-amz-date:" + amzDate + "\n"
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
-		req.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
-		canonicalHeaders = "cache-control:public, max-age=31536000, immutable\n" +
+		req.Header.Set("Cache-Control", cacheControl)
+		canonicalHeaders = "cache-control:" + cacheControl + "\n" +
 			"content-type:" + contentType + "\n" + canonicalHeaders
 		signedHeaders = "cache-control;content-type;" + signedHeaders
 	}
@@ -137,6 +145,12 @@ func (b *B2) doQuery(ctx context.Context, method, key string, query url.Values, 
 
 func (b *B2) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	return b.do(ctx, http.MethodPut, key, data, contentType)
+}
+
+// PutMutable stores an object whose name stays fixed while content may
+// change (bucket-root files), so it gets a short cache lifetime.
+func (b *B2) PutMutable(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.doCache(ctx, http.MethodPut, key, data, contentType, "public, max-age=3600")
 }
 
 func (b *B2) Delete(ctx context.Context, key string) error {

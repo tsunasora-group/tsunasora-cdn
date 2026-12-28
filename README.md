@@ -35,14 +35,23 @@ https://cdn.tsunasora.com/<サービス>/<識別子>.<拡張子>
 Backblaze公式にも同じ構成の手順が公開されています:
 [Deliver Public Backblaze B2 Content Through Cloudflare CDN](https://www.backblaze.com/docs/cloud-storage-deliver-public-backblaze-b2-content-through-cloudflare-cdn)
 
-## 予約パス
+## ルートファイル
 
-ルート直下は紹介ページ用に予約されています。
+全サービス共通のファイルは、ファイル名そのままでルート直下から配信できます。
 
-- `/`（`index.html`）: この紹介ページ
+```
+https://cdn.tsunasora.com/<ファイル名>
+```
+
+`logo.png` や `favicon.ico` のような共通素材向けです。管理画面の
+「ルートファイル」からアップロードでき、同名で上書きできます。
+名前が固定で内容が変わりうるため、キャッシュは
+`Cache-Control: public, max-age=3600` です。操作できるのは管理者のみで、
+サービスごとのAPIキーでは扱えません。紹介ページ（`index.html`）も
+ルートファイルとして更新できます。
 
 サービス名に使えるのは英小文字・数字・ハイフンのみで、
-予約パスと衝突する名前は登録できません。
+ルートファイルと衝突する名前は登録できません。
 
 ## API
 
@@ -54,6 +63,9 @@ Backblaze公式にも同じ構成の手順が公開されています:
 - `GET /api/services/{service}/files` — ファイル一覧
 - `DELETE /api/services/{service}/files/{identifier}` — 削除
 - `GET /api/bucket/files` — バケット全ファイル一覧（管理者のみ）
+- `POST /api/root/files` — ルートファイルのアップロード／上書き（管理者のみ）
+- `GET /api/root/files` — ルートファイル一覧（管理者のみ）
+- `DELETE /api/root/files/{name}` — ルートファイルの削除（管理者のみ）
 
 認証は、管理画面の認証ゲート経由か、サービスごと／管理者のAPIキー
 （`Authorization: Bearer`）です。メタデータはSQLite／MySQL／PostgreSQLに

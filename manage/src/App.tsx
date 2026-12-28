@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Service = { name: string; fileCount: number; createdAt: string };
+type RootFile = {
+  name: string;
+  originalName: string;
+  size: number;
+  contentType: string;
+  url: string;
+  createdAt: string;
+  updatedAt: string;
+};
 type FileMeta = {
   identifier: string;
   ext: string;
@@ -44,6 +53,10 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const [rootFiles, setRootFiles] = useState<RootFile[]>([]);
+  const [rootName, setRootName] = useState("");
+  const [rootDragging, setRootDragging] = useState(false);
+  const rootFileInput = useRef<HTMLInputElement>(null);
 
   const loadServices = useCallback(async () => {
     const data = await api<{ services: Service[] }>("/api/services");
@@ -67,6 +80,14 @@ export default function App() {
   useEffect(() => {
     loadFiles(selected).catch((e: Error) => setError(e.message));
   }, [selected, loadFiles]);
+
+  const loadRootFiles = useCallback(async () => {
+    const data = await api<{ files: RootFile[] }>("/api/root/files");
+    setRootFiles(Array.isArray(data.files) ? data.files : []);
+  }, []);
+  useEffect(() => {
+    loadRootFiles().catch((e: Error) => setError(e.message));
+  }, [loadRootFiles]);
 
   async function register() {
     setError("");
@@ -131,6 +152,42 @@ export default function App() {
       await api(`/api/services/${selected}/files/${file.identifier}`, { method: "DELETE" });
       await loadFiles(selected);
       await loadServices();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
+  async function uploadRoot(list: FileList | File[]) {
+    const files = Array.from(list);
+    if (files.length === 0) return;
+    if (rootName.trim() && files.length > 1) {
+      setError("ファイル名を指定する場合は1ファイルだけ選択してください");
+      return;
+    }
+    setError("");
+    setBusy(true);
+    try {
+      for (const file of files) {
+        const form = new FormData();
+        form.append("file", file);
+        if (rootName.trim()) form.append("name", rootName.trim());
+        await api("/api/root/files", { method: "POST", body: form });
+      }
+      setRootName("");
+      await loadRootFiles();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeRoot(file: RootFile) {
+    if (!confirm(`${file.name} を削除しますか。配信URLも使えなくなります。`)) return;
+    setError("");
+    try {
+      await api(`/api/root/files/${encodeURIComponent(file.name)}`, { method: "DELETE" });
+      await loadRootFiles();
     } catch (e) {
       setError((e as Error).message);
     }
@@ -262,6 +319,90 @@ export default function App() {
                           URLをコピー
                         </button>
                         <button className="button danger" onClick={() => void remove(f)}>
+                          削除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="panel" aria-labelledby="root-title">
+        <h2 id="root-title">ルートファイル</h2>
+        <p>
+          全サービス共通のファイルを、ファイル名そのままで
+          cdn.tsunasora.com/&lt;ファイル名&gt; から配信します（logo.png、favicon.icoなど）。
+          同名でアップロードすると上書きされます。
+        </p>
+        <div className="row">
+          <input
+            className="input"
+            placeholder="ファイル名（省略時は元の名前）"
+            value={rootName}
+            onChange={(e) => setRootName(e.target.value)}
+          />
+        </div>
+        <div
+          className={`drop${rootDragging ? " dragging" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setRootDragging(true);
+          }}
+          onDragLeave={() => setRootDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setRootDragging(false);
+            void uploadRoot(e.dataTransfer.files);
+          }}
+          onClick={() => rootFileInput.current?.click()}
+        >
+          ここにファイルをドロップ、またはクリックして選択（1ファイル100MBまで）
+        </div>
+        <input
+          ref={rootFileInput}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            if (e.target.files) void uploadRoot(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        {rootFiles.length === 0 ? (
+          <p>ルートファイルがありません。</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ファイル名</th>
+                  <th>配信URL</th>
+                  <th>サイズ</th>
+                  <th>更新日時</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {rootFiles.map((f) => (
+                  <tr key={f.name}>
+                    <td>{f.name}</td>
+                    <td>
+                      <a href={f.url} target="_blank" rel="noopener noreferrer">
+                        {f.url}
+                      </a>
+                    </td>
+                    <td>{formatSize(f.size)}</td>
+                    <td>{new Date(f.updatedAt).toLocaleString("ja-JP")}</td>
+                    <td>
+                      <div className="row nowrap">
+                        <button className="button secondary" onClick={() => navigator.clipboard.writeText(f.url)}>
+                          URLをコピー
+                        </button>
+                        <button className="button danger" onClick={() => void removeRoot(f)}>
                           削除
                         </button>
                       </div>

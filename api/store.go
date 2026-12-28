@@ -47,6 +47,10 @@ type Store interface {
 	ListFiles(service string) ([]*FileMeta, error)
 	DeleteFile(service, identifier string) error
 	RegisteredFiles() (map[string]RegisteredFile, error)
+	UpsertRootFile(meta *RootFileMeta) error
+	ListRootFiles() ([]*RootFileMeta, error)
+	GetRootFile(name string) (*RootFileMeta, bool, error)
+	DeleteRootFile(name string) error
 	Close() error
 }
 
@@ -89,6 +93,15 @@ func (s *sqlStore) migrate() error {
 			url VARCHAR(512) NOT NULL,
 			created_at VARCHAR(40) NOT NULL,
 			PRIMARY KEY (service, identifier)
+		)`,
+		`CREATE TABLE IF NOT EXISTS root_files (
+			name VARCHAR(128) PRIMARY KEY,
+			original_name VARCHAR(512) NOT NULL,
+			size BIGINT NOT NULL,
+			content_type VARCHAR(128) NOT NULL,
+			url VARCHAR(512) NOT NULL,
+			created_at VARCHAR(40) NOT NULL,
+			updated_at VARCHAR(40) NOT NULL
 		)`,
 	}
 	for _, stmt := range stmts {
@@ -247,6 +260,68 @@ func (s *sqlStore) RegisteredFiles() (map[string]RegisteredFile, error) {
 		out[service+"/"+identifier+ext] = RegisteredFile{Service: service, Original: original}
 	}
 	return out, rows.Err()
+}
+
+func (s *sqlStore) UpsertRootFile(meta *RootFileMeta) error {
+	query := `INSERT INTO root_files (name, original_name, size, content_type, url, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`
+	if s.dialect == "mysql" {
+		query += ` ON DUPLICATE KEY UPDATE original_name = VALUES(original_name),
+			size = VALUES(size), content_type = VALUES(content_type),
+			url = VALUES(url), updated_at = VALUES(updated_at)`
+	} else {
+		query += ` ON CONFLICT (name) DO UPDATE SET original_name = excluded.original_name,
+			size = excluded.size, content_type = excluded.content_type,
+			url = excluded.url, updated_at = excluded.updated_at`
+	}
+	_, err := s.db.Exec(s.q(query), meta.Name, meta.Original, meta.Size,
+		meta.ContentType, meta.URL, fmtTime(meta.CreatedAt), fmtTime(meta.UpdatedAt))
+	return err
+}
+
+func scanRootFile(rows interface{ Scan(...any) error }) (*RootFileMeta, error) {
+	var m RootFileMeta
+	var created, updated string
+	err := rows.Scan(&m.Name, &m.Original, &m.Size, &m.ContentType, &m.URL, &created, &updated)
+	if err != nil {
+		return nil, err
+	}
+	m.CreatedAt = parseTime(created)
+	m.UpdatedAt = parseTime(updated)
+	return &m, nil
+}
+
+const rootFileColumns = `name, original_name, size, content_type, url, created_at, updated_at`
+
+func (s *sqlStore) ListRootFiles() ([]*RootFileMeta, error) {
+	rows, err := s.db.Query(`SELECT ` + rootFileColumns + ` FROM root_files ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*RootFileMeta{}
+	for rows.Next() {
+		meta, err := scanRootFile(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, meta)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) GetRootFile(name string) (*RootFileMeta, bool, error) {
+	row := s.db.QueryRow(s.q(`SELECT `+rootFileColumns+` FROM root_files WHERE name = ?`), name)
+	meta, err := scanRootFile(row)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	return meta, err == nil, err
+}
+
+func (s *sqlStore) DeleteRootFile(name string) error {
+	_, err := s.db.Exec(s.q(`DELETE FROM root_files WHERE name = ?`), name)
+	return err
 }
 
 func (s *sqlStore) Close() error { return s.db.Close() }
