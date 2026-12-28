@@ -5,7 +5,7 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: cdn-manage
+  name: cdn-manage-example
   namespace: example-cdn
 spec:
   rules:

@@ -1,3 +1,5 @@
+# 最小デプロイメント（kustomize base）。overlay から remote base として参照し、
+# ホスト名・認証ゲート・Secret参照を上書きする使い方を想定しています。
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: example-cdn
