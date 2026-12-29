@@ -13,7 +13,7 @@ spec:
     spec:
       containers:
         - name: ui
-          image: ghcr.io/tsunasora-group/tsunasora-cdn-ui:5552710755758486419f50d43f35c71c9ed04c17
+          image: ghcr.io/tsunasora-group/tsunasora-cdn-ui:b6d72a3bc5709ca8d140a077247fb8ac74162605
           imagePullPolicy: IfNotPresent
           ports: [{ containerPort: 8080 }]
           readinessProbe:
